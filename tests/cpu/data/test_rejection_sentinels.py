@@ -6,6 +6,10 @@
 import pyarrow as pa
 import pytest
 from datasets import Dataset
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PreTrainedTokenizerFast
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
@@ -181,6 +185,44 @@ def test_tokenize_dataset_all_rejected_still_fails_loud():
     config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(dataset, _WordTokenizer(), config)
+
+
+@pytest.fixture
+def packed_text_tokenizer():
+    backend = Tokenizer(WordLevel({"<unk>": 0, "a": 1, "b": 2, "</s>": 3}, unk_token="<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="</s>")
+
+
+@pytest.mark.parametrize("append_eos", [False, True])
+def test_packed_raw_text_preserves_order_eos_and_untruncated_documents(packed_text_tokenizer, append_eos):
+    documents = [None, ""] * (_NUM_REJECTED // 2) + ["a a a a a", " ", "b", "a"]
+    dataset = Dataset.from_dict({"doc": documents, "labels": [42] * len(documents)})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="doc",
+        max_length=4,
+        pack_sequences=True,
+        append_eos=append_eos,
+        num_proc=2,
+    )
+
+    result = tokenize_dataset(dataset, packed_text_tokenizer, config)
+
+    expected = [[1, 1, 1, 1, 1, 3], [3], [2, 3], [1, 3]] if append_eos else [[1, 1, 1, 1, 1], [2], [1]]
+    assert result[:] == {"input_ids": expected, "attention_mask": [[1] * len(ids) for ids in expected]}
+    assert result.data.schema.field("input_ids").type.value_type == pa.int32()
+    assert result.data.schema.field("attention_mask").type.value_type == pa.int8()
+
+
+@pytest.mark.parametrize("documents", [{"text": ["", None]}, {"text": [3, 4]}, {"wrong_field": ["a", "b"]}])
+def test_packed_raw_text_rejects_an_invalid_entire_split(packed_text_tokenizer, documents):
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=4, pack_sequences=True, num_proc=1
+    )
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped.*2 → 0"):
+        tokenize_dataset(Dataset.from_dict(documents), packed_text_tokenizer, config)
 
 
 def test_map_and_filter_survives_all_rejected_string_writer_batch():

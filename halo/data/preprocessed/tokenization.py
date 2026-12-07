@@ -10,7 +10,7 @@ from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from transformers import AutoConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -22,7 +22,7 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -44,6 +44,9 @@ from halo.model_loading.tokenizer_setup import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Packed documents are untruncated before packing; bound the documents held by each worker's tokenizer.
+_PACKED_TEXT_BATCH_ROWS = 64
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -173,6 +176,31 @@ def _row_processor(
     )
 
 
+def _tokenize_packed_text_batch(
+    texts: list[object], *, tokenizer: PreTrainedTokenizerFast, eos_id: int | None
+) -> dict[str, list[list[int]]]:
+    valid_texts = [text for text in texts if isinstance(text, str) and text]
+    encodings = iter(
+        tokenizer(valid_texts, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
+        if valid_texts
+        else ()
+    )
+    rejection = build_rejection_row()
+    input_ids, attention_mask = [], []
+    for text in texts:
+        if isinstance(text, str) and text:
+            ids = next(encodings)
+            if eos_id is not None:
+                ids.append(eos_id)
+            if ids:
+                input_ids.append(ids)
+                attention_mask.append([1] * len(ids))
+                continue
+        input_ids.append(rejection["input_ids"])
+        attention_mask.append(rejection["attention_mask"])
+    return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+
 def _bake_labels(
     tokenized: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -231,13 +259,30 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    map_kwargs = {}
+    if (
+        config.mode == "text"
+        and config.pack_sequences
+        and config.tokenizer_backend == "hf"
+        and isinstance(tokenizer, PreTrainedTokenizerFast)
+        and config.text_field in dataset.column_names
+    ):
+        processor = functools.partial(
+            _tokenize_packed_text_batch,
+            tokenizer=tokenizer,
+            eos_id=tokenizer.eos_token_id if config.append_eos else None,
+        )
+        map_kwargs = {"batched": True, "batch_size": _PACKED_TEXT_BATCH_ROWS, "input_columns": [config.text_field]}
+    else:
+        processor = _row_processor(config, tokenizer, eos_token_ids)
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        processor,
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
+        **map_kwargs,
     )
     tokenized = _drop_rejected_rows(
         tokenized,

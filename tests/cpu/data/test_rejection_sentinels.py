@@ -195,8 +195,8 @@ def packed_text_tokenizer():
 
 
 @pytest.mark.parametrize("append_eos", [False, True])
-def test_packed_raw_text_preserves_order_eos_and_untruncated_documents(packed_text_tokenizer, append_eos):
-    documents = [None, ""] * (_NUM_REJECTED // 2) + ["a a a a a", " ", "b", "a"]
+def test_packed_raw_text_preserves_order_eos_and_untruncated_documents(packed_text_tokenizer, append_eos, caplog):
+    documents = [None, ""] * (_NUM_REJECTED // 2) + ["a a a a a", " ", "b", None, "unknown", "a"]
     dataset = Dataset.from_dict({"doc": documents, "labels": [42] * len(documents)})
     config = PreprocessingConfig(
         model_name_or_path="fake/model",
@@ -210,10 +210,20 @@ def test_packed_raw_text_preserves_order_eos_and_untruncated_documents(packed_te
 
     result = tokenize_dataset(dataset, packed_text_tokenizer, config)
 
-    expected = [[1, 1, 1, 1, 1, 3], [3], [2, 3], [1, 3]] if append_eos else [[1, 1, 1, 1, 1], [2], [1]]
+    expected = [[1, 1, 1, 1, 1], [2], [0], [1]]
+    if append_eos:
+        expected = [[1, 1, 1, 1, 1, 3], [3], [2, 3], [0, 3], [1, 3]]
     assert result[:] == {"input_ids": expected, "attention_mask": [[1] * len(ids) for ids in expected]}
     assert result.data.schema.field("input_ids").type.value_type == pa.int32()
     assert result.data.schema.field("attention_mask").type.value_type == pa.int8()
+    assert f"Filtered out {len(documents) - len(expected)}/{len(documents)} examples" in caplog.text
+
+
+def test_packed_raw_text_empty_split_is_not_treated_as_all_rejected(packed_text_tokenizer):
+    dataset = Dataset.from_dict({"text": ["a"]}).select([])
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", pack_sequences=True, max_length=4)
+
+    assert len(tokenize_dataset(dataset, packed_text_tokenizer, config)) == 0
 
 
 @pytest.mark.parametrize("documents", [{"text": ["", None]}, {"text": [3, 4]}, {"wrong_field": ["a", "b"]}])

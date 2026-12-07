@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -114,15 +115,23 @@ def _drop_rejected_rows(
     stage: str,
     cause: str,
     context: str,
+    packed_text_masks: bool = False,
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter(
-        tokenized,
-        is_valid_example,
-        desc=f"filtering {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-    )
+    if packed_text_masks:
+        if original_len:
+            # The packed-text map emits either [0] or a nonempty all-ones mask; never decode its token lists here.
+            first_mask = pc.list_element(tokenized.with_format("arrow")["attention_mask"], 0)
+            if pc.min(first_mask).as_py() == 0:
+                tokenized = tokenized.select(pc.indices_nonzero(first_mask).to_numpy())
+    else:
+        tokenized = coordinated_filter(
+            tokenized,
+            is_valid_example,
+            desc=f"filtering {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -260,13 +269,14 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     map_kwargs = {}
-    if (
+    batched_packed_text = (
         config.mode == "text"
         and config.pack_sequences
         and config.tokenizer_backend == "hf"
         and isinstance(tokenizer, PreTrainedTokenizerFast)
         and config.text_field in dataset.column_names
-    ):
+    )
+    if batched_packed_text:
         processor = functools.partial(
             _tokenize_packed_text_batch,
             tokenizer=tokenizer,
@@ -294,6 +304,7 @@ def tokenize_dataset(
             "assistant_message_template that does not match the rendered assistant turn"
         ),
         context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        packed_text_masks=batched_packed_text,
     )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)

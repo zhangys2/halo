@@ -5,41 +5,40 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-mistral
+- Model: mistralai/Mistral-Small-4-119B-2603
+- Category (optimization tracks): data-processing
+- Reference row (optimization tracks): mistral-small-4-data-processing-cpu16
+- Best-use tracks: none
+- Team lead: @zhangys2
+- Branch of the public fork that holds the final code: opt-mistral-cpu
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Packed raw-text preparation in `halo/data/preprocessed/tokenization.py` encodes 64 documents at a time with the fast Hugging Face tokenizer, then drops rejected rows with an Arrow mask instead of `Dataset.filter`. Chat, vision, and other tokenizer paths are unchanged. On `mistral-small-4-data-processing-cpu16` the packed `input_ids` and `seq_lengths` match the base, and the sample goes from 2331.4 to 3178.5 input rows/s.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+The headline is 2331.4 rows/s without the change and 3178.5 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 1.3634. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 53.1 seconds on the base and 41.6 seconds on the candidate.
+
+- whole sample: 2331.4 to 3178.5 rows/s
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+The manifest sets `run.gpus` to 1 and `run.minutes` to 2. A cold measure of the candidate took about 86 seconds. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+nothing
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The change does not affect the training loop, so the 15 single-step-time points do not apply and the entry caps at 85. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 3178.5 rows/s is not the judged number. `final_review` is false.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @zhangys2, 2026-12-03

@@ -1,0 +1,222 @@
+{
+  "scope": "Results reconciled from pinned generation and local Landlock outputs. No final-set retuning.",
+  "base_revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+  "image": "public.ecr.aws/whitecircle/halo@sha256:aaeab65bf047504335f83964f88e41575e0d7d4b7e3562392b68f297701425c5",
+  "decoding": {
+    "backend": "hf",
+    "batch_size": 32,
+    "max_new_tokens": 1536,
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "verify_workers": 4
+  },
+  "runtime": {
+    "sandbox": "hardened",
+    "python": "3.12",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1"
+  },
+  "frozen_eval_sha256": "9ebaf0c740d737c875c69d5aca206cc72587996cb61a6cb064b719bf821935e7",
+  "ood_sha256": "796cc3a70da5af48131f787715f2993c0705043902cf96b8fe7f5191ac08fde5",
+  "bare_gemma_hf_job": "6b140599dccc34da9452ee54",
+  "paired_modal_app": "ap-Jg93vBXZ6ovrrz7vefNsdz",
+  "bare_gemma": [
+    {
+      "seed": 42,
+      "passed": 25,
+      "task_a": 25,
+      "task_b": 0,
+      "cap": 139
+    },
+    {
+      "seed": 43,
+      "passed": 25,
+      "task_a": 25,
+      "task_b": 0,
+      "cap": 135
+    },
+    {
+      "seed": 44,
+      "passed": 25,
+      "task_a": 24,
+      "task_b": 1,
+      "cap": 133
+    }
+  ],
+  "official_mean": {
+    "bare_gemma": 0.125,
+    "selected": 0.7166666666666667
+  },
+  "matched_200": {
+    "split": "matched",
+    "n_per_seed": 200,
+    "metrics": {
+      "sft-v2-checkpoint-171": [
+        {
+          "passed": 93,
+          "task_a": 53,
+          "task_b": 40,
+          "cap": 4,
+          "restarts": 0,
+          "statuses": {
+            "ok": 165,
+            "no_code": 4,
+            "crash": 30,
+            "timeout": 1
+          },
+          "seed": 42
+        },
+        {
+          "passed": 102,
+          "task_a": 57,
+          "task_b": 45,
+          "cap": 3,
+          "restarts": 0,
+          "statuses": {
+            "ok": 168,
+            "no_code": 3,
+            "crash": 27,
+            "timeout": 2
+          },
+          "seed": 43
+        },
+        {
+          "passed": 100,
+          "task_a": 56,
+          "task_b": 44,
+          "cap": 1,
+          "restarts": 0,
+          "statuses": {
+            "ok": 171,
+            "crash": 27,
+            "domain": 1,
+            "no_code": 1
+          },
+          "seed": 44
+        }
+      ],
+      "sft-v3-checkpoint-216": [
+        {
+          "passed": 143,
+          "task_a": 55,
+          "task_b": 88,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "ok": 188,
+            "crash": 10,
+            "domain": 1,
+            "no_code": 1
+          },
+          "seed": 42
+        },
+        {
+          "passed": 143,
+          "task_a": 55,
+          "task_b": 88,
+          "cap": 2,
+          "restarts": 0,
+          "statuses": {
+            "ok": 193,
+            "arbitrage": 1,
+            "no_code": 2,
+            "domain": 1,
+            "crash": 3
+          },
+          "seed": 43
+        },
+        {
+          "passed": 144,
+          "task_a": 53,
+          "task_b": 91,
+          "cap": 3,
+          "restarts": 0,
+          "statuses": {
+            "ok": 188,
+            "no_code": 3,
+            "crash": 9
+          },
+          "seed": 44
+        }
+      ]
+    },
+    "paired": {
+      "42": {
+        "gained": 66,
+        "lost": 16
+      },
+      "43": {
+        "gained": 63,
+        "lost": 22
+      },
+      "44": {
+        "gained": 56,
+        "lost": 12
+      }
+    },
+    "passes": [
+      100,
+      143
+    ],
+    "task_b_passes": [
+      44,
+      88
+    ],
+    "pass": true
+  },
+  "ood_60": {
+    "split": "ood",
+    "n_per_seed": 60,
+    "metrics": {
+      "sft-v2-checkpoint-171": [
+        {
+          "passed": 21,
+          "task_a": 13,
+          "task_b": 8,
+          "cap": 1,
+          "restarts": 0,
+          "statuses": {
+            "ok": 45,
+            "domain": 2,
+            "crash": 10,
+            "timeout": 2,
+            "no_code": 1
+          },
+          "seed": 42
+        }
+      ],
+      "sft-v3-checkpoint-216": [
+        {
+          "passed": 39,
+          "task_a": 11,
+          "task_b": 28,
+          "cap": 1,
+          "restarts": 0,
+          "statuses": {
+            "ok": 54,
+            "crash": 5,
+            "no_code": 1
+          },
+          "seed": 42
+        }
+      ]
+    },
+    "paired": {
+      "42": {
+        "gained": 24,
+        "lost": 6
+      }
+    },
+    "passes": [
+      21,
+      39
+    ],
+    "task_b_passes": [
+      8,
+      28
+    ],
+    "pass": true
+  },
+  "release_manifest_sha256": "e253c97c6abf3bc3f1b20778d36aaba09991c8a3c1c9eb2989b8e54461a25788",
+  "model_bytes": 51644346959
+}

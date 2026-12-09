@@ -1,165 +1,101 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
+# Halo Competition submission, ft-gemma track. competition/SUBMISSION.md goes with it.
 schema: 1
-
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
-base_commit: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+track: ft-gemma
+partner_tracks: [modal]
+title: "Teaching Gemma 4 to write verifiable derivatives pricers"
+description: >-
+  Completion-only LoRA SFT in Halo on verified numerical programs for raw SVI
+  calibration and American options with discrete cash dividends. Starting from
+  bare Gemma 4, train on 1,914 frozen examples plus 480 verified Task B
+  alternatives on prompts absent from the original mix. Evaluate a single
+  generated program against trusted numerical references under Landlock.
+base_commit: db5cca3f2f529557a50dc9c76d116469dfbbdb32
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
-
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+  command: "python quant/cloud/eval_release.py --model zhangys1/halo-gemma-4-26b-quant-sft-v3 --seed 42"
+  config: quant/configs/sft-gemma4-26b-lora.yaml
+  gpus: 1
+  hardware: H200
+  minutes: 18  # Measured 2026-12-10 on one Modal H200, model download included: frozen eval file, scorer sandbox in baseline mode (Modal has no Landlock).
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+  metric: overall_pass_rate
+  unit: fraction
+  baseline: 0.125
+  value: 0.7166666666666667
+  repeats: 3
+  seed: 42
+  conditions: >-
+    Three-seed arithmetic mean over 200 frozen cases per seed, seeds 42/43/44.
+    One H200, pinned Halo image, transformers batch 32, cap 1536,
+    temperature 0.6, top-p 0.95, unchanged no-thinking template, local Landlock
+    scoring. Bare Gemma baseline generated in a pinned HF H200 job; selected
+    checkpoint generated in a pinned Modal H200 job. The separate v2-v3
+    promotion comparison used a shared Modal job.
+  points:
+    - {label: "seed 42, pass rate", baseline: 0.125, value: 0.715}
+    - {label: "seed 43, pass rate", baseline: 0.125, value: 0.715}
+    - {label: "seed 44, pass rate", baseline: 0.125, value: 0.72}
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
-
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+  post: ""
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
-
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+  checkpoint: zhangys1/halo-gemma-4-26b-quant-sft-v3
+  recipe: quant/configs/sft-gemma4-26b-lora.yaml
+  command: >-
+    bash quant/cloud/train_in_job.sh scripts/training/sft.py
+    quant/configs/sft-gemma4-26b-lora.yaml data/sft-v3-mix480/train.jsonl
+    --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+    --output_dir=outputs/sft-v3-mix480-run2
+    --num_train_epochs=3 --eval_steps=25 --save_steps=52 --save_total_limit=1
+  dataset: https://huggingface.co/datasets/zhangys1/halo-quant-sft-v3-data
+  dataset_code: quant/cloud/build_release_mix.py
+  generated_with:
+    - "Mistral Batch: deepseek-v4-1-flash-1017:high"
+    - "Mistral API: deepseek-v4-1-flash-1017:high"
+    - "Hugging Face Jobs: google/gemma-4-26B-A4B-it + SFT v2 checkpoint-171"
+  eval_command: "python quant/cloud/eval_release.py --model <model> --seed <seed>"
+  eval_data: "None committed. eval_command regenerates the 200 held-out items from the public seeds in quant/schema.py (task_a 20000-20059, task_b 10000-10139) and checks that their parameters have sha256 98f21d8463ebc98de14801402a0615a55884a8654b8377b1eea987b9c4252931 before any model runs. Reference solutions are computed at run time; see competition/SUBMISSION.md."
+  post: ""
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: >-
+    Modal H200 trained SFT v3 for 216 steps in 1,555 seconds of trainer time
+    and generated 1,320 paired final outputs under matched settings. A Modal
+    CPU worker streaming-merged the selected checkpoint to a private Volume;
+    a fresh H200 worker verified the staged files and ran the non-final smoke.
+    All numerical scoring ran locally under Landlock.
+  url: ""
   video: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
 final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+builds_on:
+  - https://huggingface.co/google/gemma-4-26B-A4B-it
+  - https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+  - https://github.com/whitecircle/halo
+writeup: ""
+artifacts:
+  - competition/evidence.json
+agents:
+  - name: "omp"
+    model: "GPT-6.2 Sol"
+  - name: "agy"
+    model: "Gemini 4 Hydrogen"
+  - name: "Claude Code"
+    model: "Claude Sonnet 5.5"
+notes: >-
+  Dev Task A floor was waived after dev-60 and before challenger final outputs.
+  V3 was the only challenger. Bare Gemma passed 25 of 200 on each of seeds
+  42, 43 and 44. The selected checkpoint passed 143, 143 and 144 of 200.
+  Matched promotion medians against SFT v2: overall 143 vs 100 of 200,
+  Task B 88 vs 44 of 140, Task A 55 vs 56 of 60.
+  OOD at seed 42: overall 39 vs 21 of 60, B 28 vs 8 of 45, A 11 vs 13 of 15.
+  None of these promotion metrics is the official bare-Gemma headline.
+  result.seed 42 is the training seed (seed: 42 in quant/configs/sft-gemma4-26b-lora.yaml); the eval seeds are 42, 43 and 44.
+limitations: >-
+  Synthetic numerical-program benchmarks only; not independently validated
+  for production pricing. Relative to SFT v2, the Task B gains come with
+  lower Task A medians on matched data and fewer Task A passes on OOD.
+  Evaluation requires Landlock and a tightly pinned generation runtime.
+extra:
+  model: "google/gemma-4-26B-A4B-it"

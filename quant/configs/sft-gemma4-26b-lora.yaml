@@ -1,0 +1,51 @@
+model_name_or_path: google/gemma-4-26B-A4B-it
+attn_implementation: sdpa
+moe_balancing: none
+pad_token: <pad>
+chat_template: quant/gemma4-nothink.jinja
+force_chat_template: true
+
+dataset:
+  - /data/sft_train.jsonl
+conversation_field: messages
+train_on_completions_only: true
+assistant_message_template: "<|turn>model\n<|channel>thought\n<channel|>"
+test_size: 0.05
+
+expert_parallel_size: 1
+bf16: true
+fp32_experts: false
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+packing: true
+max_length: 4096
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+num_train_epochs: 1
+learning_rate: 1.0e-04
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+output_dir: /outputs/sft-gemma4-26b-lora
+eval_strategy: steps
+eval_steps: 50
+save_strategy: steps
+save_steps: 100
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+seed: 42

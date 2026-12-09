@@ -1,5 +1,6 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import contextlib
 import functools
 import logging
 from collections.abc import Callable
@@ -22,11 +23,17 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, uses_packed_bpe
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -186,14 +193,10 @@ def _row_processor(
 
 
 def _tokenize_packed_text_batch(
-    texts: list[object], *, tokenizer: PreTrainedTokenizerFast, eos_id: int | None
+    texts: list[object], *, tokenizer: PreTrainedTokenizerFast, eos_id: int | None, use_native: bool
 ) -> dict[str, list[list[int]]]:
     valid_texts = [text for text in texts if isinstance(text, str) and text]
-    encodings = iter(
-        tokenizer(valid_texts, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
-        if valid_texts
-        else ()
-    )
+    encodings = iter(encode_packed_bpe(tokenizer, valid_texts, use_native=use_native) if valid_texts else ())
     rejection = build_rejection_row()
     input_ids, attention_mask = [], []
     for text in texts:
@@ -276,24 +279,34 @@ def tokenize_dataset(
         and isinstance(tokenizer, PreTrainedTokenizerFast)
         and config.text_field in dataset.column_names
     )
+    native_context = contextlib.nullcontext(None)
     if batched_packed_text:
-        processor = functools.partial(
-            _tokenize_packed_text_batch,
-            tokenizer=tokenizer,
-            eos_id=tokenizer.eos_token_id if config.append_eos else None,
+        native_context = prepare_packed_bpe(
+            tokenizer,
+            scratch_dir=ensure_cache_dir(),
+            num_proc=resolve_map_num_proc(config.num_proc),
         )
         map_kwargs = {"batched": True, "batch_size": _PACKED_TEXT_BATCH_ROWS, "input_columns": [config.text_field]}
-    else:
-        processor = _row_processor(config, tokenizer, eos_token_ids)
-    tokenized = coordinated_map(
-        dataset,
-        processor,
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        **map_kwargs,
-    )
+    with native_context as native:
+        processor = (
+            functools.partial(
+                _tokenize_packed_text_batch,
+                tokenizer=tokenizer,
+                eos_id=tokenizer.eos_token_id if config.append_eos else None,
+                use_native=native is not None and uses_packed_bpe(tokenizer),
+            )
+            if batched_packed_text
+            else _row_processor(config, tokenizer, eos_token_ids)
+        )
+        tokenized = coordinated_map(
+            dataset,
+            processor,
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            **map_kwargs,
+        )
     tokenized = _drop_rejected_rows(
         tokenized,
         config,

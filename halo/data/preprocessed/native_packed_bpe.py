@@ -1,0 +1,215 @@
+"""Optional native encoder for the isolated Tekken split followed by byte-level BPE."""
+
+import contextlib
+import functools
+import importlib.util
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sysconfig
+import tempfile
+from array import array
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from pathlib import Path
+
+import multiprocess
+from tokenizers import Regex
+from tokenizers.pre_tokenizers import Split
+from transformers import PreTrainedTokenizerFast
+
+logger = logging.getLogger(__name__)
+
+_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_BYTE_LEVEL = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}
+_MODEL_OPTIONS = {
+    "type": "BPE",
+    "dropout": None,
+    "unk_token": None,
+    "continuing_subword_prefix": None,
+    "end_of_word_suffix": None,
+    "fuse_unk": False,
+    "byte_fallback": False,
+    "ignore_merges": True,
+}
+_ADDED_OPTIONS = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+_PROPERTIES = (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+", r"\p{L}+", r"\p{N}+", r"\s+")
+_PROBE = (" ABCDef hiJK /!\r\n\r/\t   z", "e\u0301 é ǅ Ⅷ١ 一 𐐀𐐨😀", "\x00a\x01 \u00a0\u2003\n \v")
+
+type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
+
+# Fork workers inherit the immutable state, but the tokenizer stays the only model in the map's pickle.
+_encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode] | None] = ContextVar("packed_bpe", default=None)
+
+
+def _supported_state(tokenizer: PreTrainedTokenizerFast) -> dict | None:
+    if type(tokenizer) is not PreTrainedTokenizerFast:
+        return None
+    state = json.loads(tokenizer.backend_tokenizer.to_str())
+    model = state["model"]
+    split = {"type": "Split", "pattern": {"Regex": _PATTERN}, "behavior": "Isolated", "invert": False}
+    post_processor = state["post_processor"]
+    if (
+        state["version"] != "1.0"
+        or state["normalizer"] is not None
+        or state["pre_tokenizer"] != {"type": "Sequence", "pretokenizers": [split, _BYTE_LEVEL]}
+        or (post_processor is not None and post_processor["type"] != "ByteLevel")
+        or {k: v for k, v in model.items() if k not in ("vocab", "merges")} != _MODEL_OPTIONS
+        or any(
+            not item["content"] or {k: v for k, v in item.items() if k not in ("id", "content")} != _ADDED_OPTIONS
+            for item in state["added_tokens"]
+        )
+    ):
+        return None
+    return state
+
+
+def _unicode_table() -> bytes:
+    """Get the property memberships from the same regex engine that runs the live HF split."""
+    classes = bytearray(0x110000)
+    splitters = [Split(Regex(pattern), "removed", invert=True) for pattern in _PROPERTIES]
+    for low, high in ((0, 0xD800), (0xE000, len(classes))):
+        for start in range(low, high, 16384):
+            text = "".join(map(chr, range(start, min(start + 16384, high))))
+            for bit, splitter in enumerate(splitters):
+                for _, (first, last) in splitter.pre_tokenize_str(text):
+                    for codepoint in range(start + first, start + last):
+                        classes[codepoint] |= 1 << bit
+    classes[ord("\r")] |= 32
+    classes[ord("\n")] |= 32
+    classes[ord(" ")] |= 64
+    classes[ord("/")] |= 128
+    return bytes(classes)
+
+
+def _vocabulary_tables(model: dict) -> tuple[bytes, bytes, bytes]:
+    vocab = model["vocab"]
+    if sorted(vocab.values()) != list(range(len(vocab))):
+        raise ValueError("Native BPE requires contiguous, unique vocabulary IDs")
+    # ByteLevel leaves these Latin-1 bytes visible and maps the other bytes above U+00FF.
+    unchanged = {*range(33, 127), *range(161, 173), *range(174, 256)}
+    shifted = iter(range(256, 512))
+    alphabet = {chr(byte if byte in unchanged else next(shifted)): byte for byte in range(256)}
+    if not alphabet.keys() <= vocab.keys():
+        raise ValueError("Native BPE requires all byte symbols in the vocabulary")
+    by_id = [b""] * len(vocab)
+    for token, index in vocab.items():
+        try:
+            by_id[index] = bytes(alphabet[char] for char in token)
+        except KeyError:
+            # ByteLevel cannot emit this token outside the added-token matcher.
+            continue
+    offsets = array("I", [0])
+    for token in by_id:
+        offsets.append(offsets[-1] + len(token))
+    merges = array("I")
+    for left, right in model["merges"]:
+        merges.extend((vocab[left], vocab[right], vocab[left + right]))
+    return offsets.tobytes(), b"".join(by_id), merges.tobytes()
+
+
+def _added_prefixes(state: dict) -> bytes:
+    prefixes = bytearray(256 * 256)
+    for item in state["added_tokens"]:
+        first, *tail = item["content"].encode()[:2]
+        low = first * 256
+        if tail:
+            prefixes[low + tail[0]] = 1
+        else:
+            prefixes[low : low + 256] = b"\1" * 256
+    return bytes(prefixes)
+
+
+def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
+    name = "_halo_packed_bpe"
+    with tempfile.TemporaryDirectory(prefix="halo-packed-bpe-", dir=scratch_dir) as directory:
+        library = Path(directory) / f"{name}.so"
+        subprocess.run(
+            [
+                compiler,
+                "-O3",
+                "-std=c11",
+                "-shared",
+                "-fPIC",
+                "-I",
+                sysconfig.get_path("include"),
+                "-o",
+                str(library),
+                str(Path(__file__).with_suffix(".c")),
+            ],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "TMPDIR": directory},
+            timeout=15,
+        )
+        spec = importlib.util.spec_from_file_location(name, library)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load {name}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), _added_prefixes(state))
+    return functools.partial(module.encode, data)
+
+
+def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:
+    return tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
+
+
+@contextlib.contextmanager
+def prepare_packed_bpe(
+    tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int
+) -> Iterator[_Encode | None]:
+    """Compile and check one optional encoder before this map forks its workers."""
+    native = None
+    if tokenizer is not None:
+        try:
+            if num_proc > 1 and multiprocess.get_start_method() != "fork":
+                logger.debug("Native packed-text BPE requires fork workers; using Hugging Face tokenization")
+            elif (state := _supported_state(tokenizer)) is not None:
+                compiler = shutil.which("gcc")
+                if compiler is None:
+                    raise FileNotFoundError("gcc not found")
+                candidate = _build_encoder(compiler, state, scratch_dir)
+                probe = list(_PROBE)
+                actual, declined = candidate(probe)
+                if declined or actual != _encode_hf(tokenizer, probe):
+                    raise ValueError("Native BPE disagrees with Hugging Face on the startup probe")
+                native = candidate
+                logger.info("Using native byte-level BPE for packed text")
+        except Exception as exc:
+            logger.warning("Native packed-text BPE unavailable (%s); using Hugging Face tokenization", exc)
+    binding = _encoder.set((tokenizer, native) if tokenizer is not None and native is not None else None)
+    try:
+        yield native
+    finally:
+        _encoder.reset(binding)
+
+
+def uses_packed_bpe(tokenizer: PreTrainedTokenizerFast) -> bool:
+    """Check the live tokenizer before datasets pickles it into an equivalent worker copy."""
+    binding = _encoder.get()
+    return binding is not None and binding[0] is tokenizer
+
+
+def encode_packed_bpe(tokenizer: PreTrainedTokenizerFast, texts: list[str], *, use_native: bool) -> list[list[int]]:
+    """Encode without added wrappers or truncation, delegating declined rows to the existing HF path."""
+    binding = _encoder.get() if use_native else None
+    if binding is not None:
+        try:
+            encoded, declined = binding[1](texts)
+        except Exception as exc:
+            _encoder.set(None)
+            logger.warning("Native packed-text BPE failed (%s); using Hugging Face tokenization", exc)
+        else:
+            if declined:
+                fallback = _encode_hf(tokenizer, [texts[index] for index in declined])
+                for index, ids in zip(declined, fallback, strict=True):
+                    encoded[index] = ids
+            return encoded
+    return _encode_hf(tokenizer, texts)

@@ -1,0 +1,370 @@
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <stdint.h>
+#include <string.h>
+
+enum {
+    UPPER = 1, LOWER = 2, LETTER = 4, NUMBER = 8, SPACE = 16,
+    NEWLINE = 32, ASCII_SPACE = 64, SLASH = 128,
+    MAX_PIECE_BYTES = 128
+};
+
+typedef struct {
+    PyObject *buffers;
+    const unsigned char *offsets, *vocab, *merges, *classes, *prefixes;
+    uint32_t *words, *pairs;
+    uint32_t bytes[256];
+    size_t word_mask, pair_mask;
+} Bpe;
+
+typedef struct {
+    const unsigned char *end;
+    unsigned char flags;
+} Character;
+
+typedef struct {
+    uint32_t id, rank;
+} Symbol;
+
+static uint32_t read_u32(const unsigned char *buffer, size_t index) {
+    uint32_t value;
+    memcpy(&value, buffer + index * sizeof(value), sizeof(value));
+    return value;
+}
+
+static uint32_t word_hash(const unsigned char *word, size_t length) {
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < length; i++)
+        hash = (hash ^ word[i]) * UINT32_C(16777619);
+    return hash ^ (hash >> 16);
+}
+
+static uint32_t word_at(const Bpe *bpe, const unsigned char *word, size_t length) {
+    size_t slot = word_hash(word, length) & bpe->word_mask;
+    while (bpe->words[slot]) {
+        uint32_t id = bpe->words[slot] - 1;
+        uint32_t start = read_u32(bpe->offsets, id);
+        if (read_u32(bpe->offsets, id + 1) - start == length &&
+            !memcmp(word, bpe->vocab + start, length))
+            return id;
+        slot = (slot + 1) & bpe->word_mask;
+    }
+    return UINT32_MAX;
+}
+
+static size_t pair_slot(const Bpe *bpe, uint32_t left, uint32_t right) {
+    uint64_t key = ((uint64_t)left << 32) | right;
+    key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    key = (key ^ (key >> 27)) * UINT64_C(0x94d049bb133111eb);
+    size_t slot = (key ^ (key >> 31)) & bpe->pair_mask;
+    while (bpe->pairs[slot]) {
+        size_t index = (size_t)(bpe->pairs[slot] - 1) * 3;
+        if (read_u32(bpe->merges, index) == left && read_u32(bpe->merges, index + 1) == right)
+            break;
+        slot = (slot + 1) & bpe->pair_mask;
+    }
+    return slot;
+}
+
+static size_t table_capacity(size_t count) {
+    size_t capacity = 1;
+    while (capacity / 2 < count)
+        capacity *= 2;
+    return capacity;
+}
+
+static void free_bpe(Bpe *bpe) {
+    Py_XDECREF(bpe->buffers);
+    PyMem_Free(bpe->words);
+    PyMem_Free(bpe->pairs);
+    PyMem_Free(bpe);
+}
+
+static void release_bpe(PyObject *capsule) {
+    free_bpe(PyCapsule_GetPointer(capsule, "_halo_packed_bpe"));
+}
+
+static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
+    const unsigned char *offsets, *vocab, *merges, *classes, *prefixes;
+    Py_ssize_t offset_size, vocab_size, merge_size, class_size, prefix_size;
+    if (!PyArg_ParseTuple(args, "y#y#y#y#y#", &offsets, &offset_size, &vocab, &vocab_size,
+                         &merges, &merge_size, &classes, &class_size, &prefixes, &prefix_size))
+        return NULL;
+    if (offset_size < 4 || offset_size % 4 || merge_size % 12 || class_size != 0x110000 ||
+        prefix_size != 65536 || offset_size / 4 >= UINT32_MAX || merge_size / 12 >= UINT32_MAX) {
+        PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE tables");
+        return NULL;
+    }
+    size_t vocab_count = (size_t)offset_size / 4 - 1, merge_count = (size_t)merge_size / 12;
+    Bpe *bpe = PyMem_Calloc(1, sizeof(*bpe));
+    if (!bpe)
+        return PyErr_NoMemory();
+    bpe->buffers = Py_NewRef(args);
+    bpe->offsets = offsets;
+    bpe->vocab = vocab;
+    bpe->merges = merges;
+    bpe->classes = classes;
+    bpe->prefixes = prefixes;
+    size_t word_capacity = table_capacity(vocab_count), pair_capacity = table_capacity(merge_count);
+    bpe->word_mask = word_capacity - 1;
+    bpe->pair_mask = pair_capacity - 1;
+    bpe->words = PyMem_Calloc(word_capacity, sizeof(*bpe->words));
+    bpe->pairs = PyMem_Calloc(pair_capacity, sizeof(*bpe->pairs));
+    if (!bpe->words || !bpe->pairs) {
+        PyErr_NoMemory();
+        goto fail;
+    }
+    for (uint32_t id = 0; id < vocab_count; id++) {
+        uint32_t start = read_u32(offsets, id), end = read_u32(offsets, id + 1);
+        if (end < start || end > (size_t)vocab_size)
+            goto invalid;
+        if (start == end)
+            continue;
+        size_t slot = word_hash(vocab + start, end - start) & bpe->word_mask;
+        while (bpe->words[slot])
+            slot = (slot + 1) & bpe->word_mask;
+        bpe->words[slot] = id + 1;
+    }
+    for (unsigned int byte = 0; byte < 256; byte++) {
+        unsigned char key = (unsigned char)byte;
+        bpe->bytes[byte] = word_at(bpe, &key, 1);
+        if (bpe->bytes[byte] == UINT32_MAX)
+            goto invalid;
+    }
+    for (uint32_t rank = 0; rank < merge_count; rank++) {
+        size_t index = (size_t)rank * 3;
+        uint32_t left = read_u32(merges, index), right = read_u32(merges, index + 1);
+        if (left >= vocab_count || right >= vocab_count || read_u32(merges, index + 2) >= vocab_count)
+            goto invalid;
+        bpe->pairs[pair_slot(bpe, left, right)] = rank + 1;
+    }
+    PyObject *capsule = PyCapsule_New(bpe, "_halo_packed_bpe", release_bpe);
+    if (capsule)
+        return capsule;
+    goto fail;
+
+invalid:
+    PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE vocabulary or merges");
+fail:
+    free_bpe(bpe);
+    return NULL;
+}
+
+static int append_id(PyObject *output, uint32_t id) {
+    PyObject *number = PyLong_FromUnsignedLong(id);
+    if (!number)
+        return -1;
+    int result = PyList_Append(output, number);
+    Py_DECREF(number);
+    return result;
+}
+
+static int encode_piece(const Bpe *bpe, const unsigned char *text, size_t length, PyObject *output) {
+    uint32_t id = word_at(bpe, text, length);
+    if (id != UINT32_MAX)
+        return append_id(output, id);
+    if (length > MAX_PIECE_BYTES)
+        return 1;
+    Symbol symbols[MAX_PIECE_BYTES];
+    for (size_t i = 0; i < length; i++)
+        symbols[i].id = bpe->bytes[text[i]];
+    for (size_t i = 0; i + 1 < length; i++)
+        symbols[i].rank = bpe->pairs[pair_slot(bpe, symbols[i].id, symbols[i + 1].id)];
+    while (length > 1) {
+        uint32_t best = UINT32_MAX;
+        size_t at = 0;
+        for (size_t i = 0; i + 1 < length; i++) {
+            uint32_t rank = symbols[i].rank;
+            if (rank && rank < best) {
+                best = rank;
+                at = i;
+            }
+        }
+        if (best == UINT32_MAX)
+            break;
+        symbols[at].id = read_u32(bpe->merges, (size_t)(best - 1) * 3 + 2);
+        length--;
+        memmove(symbols + at + 1, symbols + at + 2, (length - at - 1) * sizeof(*symbols));
+        if (at > 0)
+            symbols[at - 1].rank = bpe->pairs[pair_slot(bpe, symbols[at - 1].id, symbols[at].id)];
+        if (at + 1 < length)
+            symbols[at].rank = bpe->pairs[pair_slot(bpe, symbols[at].id, symbols[at + 1].id)];
+    }
+    for (size_t i = 0; i < length; i++)
+        if (append_id(output, symbols[i].id) < 0)
+            return -1;
+    return 0;
+}
+
+static Character read_character(const Bpe *bpe, const unsigned char *text) {
+    uint32_t point = *text++;
+    if (point >= 0x80) {
+        unsigned int extra = point < 0xe0 ? 1 : point < 0xf0 ? 2 : 3;
+        point &= 0x7f >> (extra + 1);
+        while (extra--)
+            point = (point << 6) | (*text++ & 0x3f);
+    }
+    return (Character){text, bpe->classes[point]};
+}
+
+static const unsigned char *word_end(const Bpe *bpe, const unsigned char *start, const unsigned char *limit,
+                                     int need_lower) {
+    const unsigned char *end = start, *last_overlap = start;
+    while (end < limit) {
+        Character c = read_character(bpe, end);
+        if (!(c.flags & UPPER))
+            break;
+        end = c.end;
+        if (c.flags & LOWER)
+            last_overlap = end;
+    }
+    if (!need_lower && end == start)
+        return start;
+    const unsigned char *upper_end = end;
+    while (end < limit) {
+        Character c = read_character(bpe, end);
+        if (!(c.flags & LOWER))
+            break;
+        end = c.end;
+    }
+    return need_lower && end == upper_end ? last_overlap : end;
+}
+
+static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start, const unsigned char *limit) {
+    Character first = read_character(bpe, start);
+    int prefixed = !(first.flags & (LETTER | NUMBER | NEWLINE)) && first.end < limit;
+    // The two word alternatives each try the optional prefix before backing out of it.
+    for (int need_lower = 1; need_lower >= 0; need_lower--) {
+        if (prefixed) {
+            const unsigned char *end = word_end(bpe, first.end, limit, need_lower);
+            if (end > first.end)
+                return end;
+        }
+        const unsigned char *end = word_end(bpe, start, limit, need_lower);
+        if (end > start)
+            return end;
+    }
+    if (first.flags & NUMBER)
+        return first.end;
+    const unsigned char *punctuation = first.flags & ASCII_SPACE ? first.end : start;
+    const unsigned char *end = punctuation;
+    while (end < limit) {
+        Character c = read_character(bpe, end);
+        if (c.flags & (SPACE | LETTER | NUMBER))
+            break;
+        end = c.end;
+    }
+    if (end > punctuation) {
+        while (end < limit) {
+            Character c = read_character(bpe, end);
+            if (!(c.flags & (NEWLINE | SLASH)))
+                break;
+            end = c.end;
+        }
+        return end;
+    }
+    const unsigned char *newline_end = start, *last = start;
+    end = start;
+    while (end < limit) {
+        Character c = read_character(bpe, end);
+        if (!(c.flags & SPACE))
+            break;
+        last = end;
+        end = c.end;
+        if (c.flags & NEWLINE)
+            newline_end = end;
+    }
+    if (newline_end > start)
+        return newline_end;
+    // The negative lookahead leaves the final whitespace character before a nonspace.
+    return end < limit && last > start ? last : end;
+}
+
+static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
+    Py_ssize_t size;
+    const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
+    if (!text)
+        return NULL;
+    // CPython adds a trailing NUL. The extra prefix check there can only decline a row.
+    for (size_t i = 0; i < (size_t)size; i++)
+        if (bpe->prefixes[(unsigned int)text[i] * 256 + text[i + 1]])
+            Py_RETURN_NONE;
+    PyObject *output = PyList_New(0);
+    if (output) {
+        const unsigned char *limit = text + size;
+        for (const unsigned char *start = text; start < limit;) {
+            const unsigned char *end = split_end(bpe, start, limit);
+            int status = end > start ? encode_piece(bpe, start, (size_t)(end - start), output) : 1;
+            if (status) {
+                Py_DECREF(output);
+                output = status > 0 ? Py_NewRef(Py_None) : NULL;
+                break;
+            }
+            start = end;
+        }
+    }
+    return output;
+}
+
+static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *capsule, *texts;
+    if (!PyArg_ParseTuple(args, "OO!", &capsule, &PyList_Type, &texts))
+        return NULL;
+    const Bpe *bpe = PyCapsule_GetPointer(capsule, "_halo_packed_bpe");
+    if (!bpe)
+        return NULL;
+    Py_ssize_t size = PyList_GET_SIZE(texts);
+    PyObject *output = PyList_New(size);
+    if (!output)
+        return NULL;
+    PyObject *declined = PyList_New(0);
+    if (!declined) {
+        Py_DECREF(output);
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyObject *text = PyList_GetItem(texts, i);
+        if (!text)
+            goto fail;
+        Py_INCREF(text);
+        PyObject *ids = encode_document(bpe, text);
+        Py_DECREF(text);
+        if (ids == Py_None) {
+            Py_DECREF(ids);
+            PyObject *index = PyLong_FromSsize_t(i);
+            if (!index)
+                goto fail;
+            int status = PyList_Append(declined, index);
+            Py_DECREF(index);
+            if (status < 0)
+                goto fail;
+            ids = PyList_New(0);
+        }
+        if (!ids)
+            goto fail;
+        PyList_SET_ITEM(output, i, ids);
+    }
+    return Py_BuildValue("NN", output, declined);
+
+fail:
+    Py_DECREF(output);
+    Py_DECREF(declined);
+    return NULL;
+}
+
+static PyMethodDef methods[] = {
+    {"build", build, METH_VARARGS, NULL},
+    {"encode", encode, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef module = {
+    PyModuleDef_HEAD_INIT,
+    .m_name = "_halo_packed_bpe",
+    .m_size = -1,
+    .m_methods = methods,
+};
+
+PyMODINIT_FUNC PyInit__halo_packed_bpe(void) {
+    return PyModule_Create(&module);
+}

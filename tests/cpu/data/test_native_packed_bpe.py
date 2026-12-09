@@ -1,0 +1,188 @@
+"""Packed raw-text parity with the Hugging Face byte-level BPE pipeline."""
+
+import copy
+import os
+
+import pyarrow as pa
+import pytest
+from datasets import Dataset, DatasetDict, load_from_disk
+from tokenizers import AddedToken, Regex, Tokenizer
+from tokenizers.models import BPE
+from tokenizers.normalizers import NFKC
+from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
+from tokenizers.processors import ByteLevel as ByteLevelProcessor
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
+from halo.data.preprocessed import native_packed_bpe, tokenization
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, uses_packed_bpe
+from halo.data.preprocessed.prepare_dataset_tool import bake
+from halo.data.preprocessed.tokenization import tokenize_dataset
+
+_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_DOCUMENTS = (
+    None,
+    "",
+    "  ",
+    "abc aaaaa aaaaab",
+    "\tABCDef ghI 46 १२\r\n//\n😀",
+    "e\u0301 é ǅéf Ⅻ\u00a0一𐐀𐐨",
+    "x<eos>y [TAG]z<eos>",
+    "x☃TAGy",
+    "\x00a \x01ÀZ\u2003𓀀𐐀😀\r\n",
+    "a" * 4097,
+    "abc aaaaa\r\n" * 1024,
+)
+
+
+@pytest.fixture
+def byte_bpe():
+    vocab = {token: index for index, token in enumerate(sorted(ByteLevel.alphabet()))}
+    vocab.update({token: len(vocab) + index for index, token in enumerate(("aa", "aaa", "ab", "abc"))})
+    backend = Tokenizer(BPE(vocab, [("aa", "a"), ("a", "a"), ("a", "b")], ignore_merges=True))
+    backend.pre_tokenizer = Sequence([Split(Regex(_PATTERN), "isolated"), ByteLevel(False, use_regex=False)])
+    backend.post_processor = ByteLevelProcessor()
+    backend.add_special_tokens(
+        [AddedToken(token, normalized=False, special=True) for token in ("<eos>", "[TAG]", "☃TAG")]
+    )
+    return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+
+
+@pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
+def test_packed_bpe_map_matches_hf_and_packs_the_same_rows(byte_bpe, tmp_path, append_eos, strategy, monkeypatch):
+    documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 687
+    dataset = Dataset.from_dict({"text": documents})
+    config = PreprocessingConfig(
+        model_name_or_path="fixture",
+        mode="text",
+        pack_sequences=True,
+        packing_strategy=strategy,
+        max_length=64,
+        append_eos=append_eos,
+        num_proc=2,
+    )
+    ids = byte_bpe(
+        [text for text in documents if text], add_special_tokens=False, truncation=False, return_attention_mask=False
+    )["input_ids"]
+    if append_eos:
+        ids = [row + [byte_bpe.eos_token_id] for row in ids]
+    masks = [[1] * len(row) for row in ids]
+    oracle = Dataset(pa.table({"input_ids": pa.array(ids, pa.list_(pa.int32()))}))
+
+    with scratch_dataset_maps(str(tmp_path / "bake")):
+        with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=2) as native:
+            assert native is not None
+            plain = [text for text in documents if text]
+            direct, declined = native(plain)
+            assert declined and len(declined) < len(plain)
+            expected_ids = byte_bpe(plain, add_special_tokens=False)["input_ids"]
+            native_rows = set(range(len(plain))) - set(declined)
+            assert {plain[index] for index in native_rows} >= set(_DOCUMENTS[2:6])
+            assert all(direct[index] == expected_ids[index] for index in native_rows)
+
+            calls = tmp_path / "encode-calls.txt"
+            real_encode = tokenization.encode_packed_bpe
+
+            def recording(tokenizer, texts, *, use_native):
+                bound = native_packed_bpe._encoder.get() is not None
+                with calls.open("a") as handle:
+                    handle.write(f"{os.getpid()} {use_native} {bound}\n")
+                return real_encode(tokenizer, texts, use_native=use_native)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(tokenization, "encode_packed_bpe", recording)
+                actual = tokenize_dataset(dataset, byte_bpe, config)
+            worker_calls = [line.split() for line in calls.read_text().splitlines()]
+            assert worker_calls and all(
+                use_native == "True" and bound == "True" for _, use_native, bound in worker_calls
+            )
+            assert any(int(pid) != os.getpid() for pid, _, _ in worker_calls)
+            assert actual[:] == {"input_ids": ids, "attention_mask": masks}
+        expected = coordinated_pack(oracle, seq_length=64, strategy=strategy, split="oracle", num_proc=1)
+    output, scratch = tmp_path / "packed", tmp_path / "tool"
+    bake(DatasetDict(train=dataset), byte_bpe, config, str(output), str(scratch))
+    packed = load_from_disk(output)["train"]
+    assert packed[:] == expected[:]
+    assert not scratch.exists()
+
+
+@pytest.mark.parametrize("compiler", ["missing", "fails", "bad-scratch", "unsupported", "spawn"])
+def test_packed_bpe_falls_back_without_changing_ids(byte_bpe, tmp_path, monkeypatch, compiler, caplog):
+    scratch = tmp_path
+    if compiler == "missing":
+        monkeypatch.setattr(native_packed_bpe.shutil, "which", lambda _name: None)
+    elif compiler == "fails":
+        executable = tmp_path / "gcc"
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+        monkeypatch.setattr(native_packed_bpe.shutil, "which", lambda _name: str(executable))
+    elif compiler == "bad-scratch":
+        scratch = tmp_path / "absent"
+    elif compiler == "unsupported":
+        byte_bpe.backend_tokenizer.normalizer = NFKC()
+    elif compiler == "spawn":
+        monkeypatch.setattr(native_packed_bpe.multiprocess, "get_start_method", lambda: "spawn")
+    texts = ["𝔄bC <eos>", "abc aaaaa", "é e\u0301"]
+    expected = byte_bpe(texts, add_special_tokens=False, truncation=False)["input_ids"]
+
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(scratch), num_proc=2) as native:
+        assert native is None
+        assert encode_packed_bpe(byte_bpe, texts, use_native=uses_packed_bpe(byte_bpe)) == expected
+
+    assert ("using Hugging Face tokenization" in caplog.text) is (compiler in {"missing", "fails", "bad-scratch"})
+
+
+def test_packed_map_without_a_compiler_matches_hf(byte_bpe, tmp_path, monkeypatch):
+    monkeypatch.setattr(native_packed_bpe.shutil, "which", lambda _name: None)
+    texts = ["ABCDef ghi", "😀 e\u0301 42", "x<eos>y"]
+    config = PreprocessingConfig(
+        model_name_or_path="fixture", mode="text", pack_sequences=True, append_eos=True, num_proc=2
+    )
+    expected = [row + [byte_bpe.eos_token_id] for row in byte_bpe(texts, add_special_tokens=False)["input_ids"]]
+
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), byte_bpe, config)
+
+    assert tokenized["input_ids"] == expected
+    assert tokenized["attention_mask"] == [[1] * len(ids) for ids in expected]
+
+
+def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch, caplog):
+    def fail_after_probe(probe):
+        if probe == texts:
+            raise MemoryError("native buffer exhausted")
+        return byte_bpe(probe, add_special_tokens=False)["input_ids"], []
+
+    texts = ["ABCDef", "🧭 e\u0301", "x<eos>y"]
+    monkeypatch.setattr(native_packed_bpe, "_build_encoder", lambda *_args: fail_after_probe)
+    expected = byte_bpe(texts, add_special_tokens=False)["input_ids"]
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        for _ in range(2):
+            assert encode_packed_bpe(byte_bpe, texts, use_native=True) == expected
+    assert caplog.text.count("native buffer exhausted") == 1
+
+
+def test_packed_map_uses_the_requested_tokenizer_inside_another_bake(byte_bpe, tmp_path):
+    other = copy.deepcopy(byte_bpe)
+    other.backend_tokenizer.normalizer = NFKC()
+    texts = ["𝔄bc", "𝔄bc e\u0301"]
+    config = PreprocessingConfig(
+        model_name_or_path="fixture", mode="text", pack_sequences=True, append_eos=False, num_proc=1
+    )
+    expected = other(texts, add_special_tokens=False)["input_ids"]
+    assert expected != byte_bpe(texts, add_special_tokens=False)["input_ids"]
+    with (
+        scratch_dataset_maps(str(tmp_path / "maps")),
+        prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native,
+    ):
+        assert native is not None
+        assert tokenize_dataset(Dataset.from_dict({"text": texts}), other, config)["input_ids"] == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

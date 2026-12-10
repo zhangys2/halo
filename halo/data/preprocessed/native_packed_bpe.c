@@ -11,9 +11,9 @@ enum {
 
 typedef struct {
     PyObject *buffers;
-    const unsigned char *offsets, *vocab, *merges, *classes, *prefixes;
+    const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
     uint32_t *words, *pairs;
-    uint32_t bytes[256];
+    uint32_t bytes[256], added_starts[257];
     size_t word_mask, pair_mask;
 } Bpe;
 
@@ -84,14 +84,39 @@ static void release_bpe(PyObject *capsule) {
     free_bpe(PyCapsule_GetPointer(capsule, "_halo_packed_bpe"));
 }
 
+static int index_added_tokens(Bpe *bpe, uint32_t count, size_t size) {
+    uint32_t start = 0, first_byte = 0;
+    if (read_u32(bpe->added_offsets, 0) != 0 || read_u32(bpe->added_offsets, count) != size)
+        return -1;
+    for (uint32_t index = 0, previous = 0; index < count; index++) {
+        uint32_t end = read_u32(bpe->added_offsets, index + 1);
+        if (end <= start || end > size)
+            return -1;
+        if (index) {
+            size_t left = start - previous, right = end - start;
+            if (memcmp(bpe->added_tokens + previous, bpe->added_tokens + start, left < right ? left : right) >= 0)
+                return -1;
+        }
+        while (first_byte <= bpe->added_tokens[start])
+            bpe->added_starts[first_byte++] = index;
+        previous = start;
+        start = end;
+    }
+    while (first_byte <= 256)
+        bpe->added_starts[first_byte++] = count;
+    return 0;
+}
+
 static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
-    const unsigned char *offsets, *vocab, *merges, *classes, *prefixes;
-    Py_ssize_t offset_size, vocab_size, merge_size, class_size, prefix_size;
-    if (!PyArg_ParseTuple(args, "y#y#y#y#y#", &offsets, &offset_size, &vocab, &vocab_size,
-                         &merges, &merge_size, &classes, &class_size, &prefixes, &prefix_size))
+    const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
+    Py_ssize_t offset_size, vocab_size, merge_size, class_size, added_offset_size, added_size;
+    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#", &offsets, &offset_size, &vocab, &vocab_size,
+                         &merges, &merge_size, &classes, &class_size, &added_offsets, &added_offset_size,
+                         &added_tokens, &added_size))
         return NULL;
     if (offset_size < 4 || offset_size % 4 || merge_size % 12 || class_size != 0x110000 ||
-        prefix_size != 65536 || offset_size / 4 >= UINT32_MAX || merge_size / 12 >= UINT32_MAX) {
+        added_offset_size < 4 || added_offset_size % 4 || added_offset_size / 4 >= UINT32_MAX ||
+        offset_size / 4 >= UINT32_MAX || merge_size / 12 >= UINT32_MAX) {
         PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE tables");
         return NULL;
     }
@@ -104,7 +129,12 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     bpe->vocab = vocab;
     bpe->merges = merges;
     bpe->classes = classes;
-    bpe->prefixes = prefixes;
+    bpe->added_offsets = added_offsets;
+    bpe->added_tokens = added_tokens;
+    if (index_added_tokens(bpe, (uint32_t)(added_offset_size / 4 - 1), (size_t)added_size) < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE added-token table");
+        goto fail;
+    }
     size_t word_capacity = table_capacity(vocab_count), pair_capacity = table_capacity(merge_count);
     bpe->word_mask = word_capacity - 1;
     bpe->pair_mask = pair_capacity - 1;
@@ -337,6 +367,29 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
     return end < limit && last > start ? last : end;
 }
 
+static int contains_added_token(const Bpe *bpe, const unsigned char *text, const unsigned char *limit) {
+    if (!bpe->added_starts[256])
+        return 0;
+    for (; text < limit; text++) {
+        uint32_t low = bpe->added_starts[*text], high = bpe->added_starts[*text + 1];
+        // The table is prefix-free, so a matching prefix compares equal at any document position.
+        while (low < high) {
+            uint32_t index = low + (high - low) / 2;
+            uint32_t start = read_u32(bpe->added_offsets, index);
+            size_t length = read_u32(bpe->added_offsets, index + 1) - start;
+            size_t remaining = (size_t)(limit - text);
+            int order = memcmp(text, bpe->added_tokens + start, length < remaining ? length : remaining);
+            if (!order && length <= remaining)
+                return 1;
+            if (order <= 0)
+                high = index;
+            else
+                low = index + 1;
+        }
+    }
+    return 0;
+}
+
 static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
     Py_ssize_t size;
     const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
@@ -346,13 +399,11 @@ static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
         PyErr_Clear();
         Py_RETURN_NONE;
     }
-    // CPython adds a trailing NUL. The extra prefix check there can only decline a row.
-    for (size_t i = 0; i < (size_t)size; i++)
-        if (bpe->prefixes[(unsigned int)text[i] * 256 + text[i + 1]])
-            Py_RETURN_NONE;
+    const unsigned char *limit = text + size;
+    if (contains_added_token(bpe, text, limit))
+        Py_RETURN_NONE;
     PyObject *output = PyList_New(0);
     if (output) {
-        const unsigned char *limit = text + size;
         for (const unsigned char *start = text; start < limit;) {
             const unsigned char *end = split_end(bpe, start, limit);
             if (!end) {

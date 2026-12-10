@@ -79,8 +79,8 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 
 Packed raw-text bakes with the `hf` backend can use native byte-level BPE when the loaded tokenizer
 uses the supported Tekken split and BPE settings. Halo builds the encoder in run scratch with GCC before
-starting map workers. If setup fails or the tokenizer differs, the bake uses Hugging Face. Rows that may
-contain added tokens or exceed the native merge limit also use Hugging Face. EOS, masks and packing
+starting map workers. If setup fails or the tokenizer differs, the bake uses Hugging Face. Rows with a complete
+added-token match or a piece that exceeds the native merge limit also use Hugging Face. EOS, masks and packing
 follow the same rules on both paths.
 
 If dropping empties a split the script raises and names the usual cause: a wrong

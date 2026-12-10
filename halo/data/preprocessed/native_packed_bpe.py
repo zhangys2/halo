@@ -117,16 +117,15 @@ def _vocabulary_tables(model: dict) -> tuple[bytes, bytes, bytes]:
     return offsets.tobytes(), b"".join(by_id), merges.tobytes()
 
 
-def _added_prefixes(state: dict) -> bytes:
-    prefixes = bytearray(256 * 256)
-    for item in state["added_tokens"]:
-        first, *tail = item["content"].encode()[:2]
-        low = first * 256
-        if tail:
-            prefixes[low + tail[0]] = 1
-        else:
-            prefixes[low : low + 256] = b"\1" * 256
-    return bytes(prefixes)
+def _added_token_tables(state: dict) -> tuple[bytes, bytes]:
+    offsets = array("I", [0])
+    literals = []
+    for token in sorted(item["content"].encode() for item in state["added_tokens"]):
+        # A hit on a shorter token already delegates any overlapping match to Hugging Face.
+        if not literals or not token.startswith(literals[-1]):
+            literals.append(token)
+            offsets.append(offsets[-1] + len(token))
+    return offsets.tobytes(), b"".join(literals)
 
 
 def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
@@ -156,7 +155,7 @@ def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
             raise ImportError(f"Cannot load {name}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), _added_prefixes(state))
+    data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), *_added_token_tables(state))
     return functools.partial(module.encode, data)
 
 

@@ -52,6 +52,16 @@ _DECODER_PROBE = textwrap.dedent(
         free(buffer);
     }}
 
+    static void check_added(const Bpe *bpe, const char *bytes, size_t length, int expect) {{
+        unsigned char *buffer = malloc(length ? length : 1);
+        memcpy(buffer, bytes, length);
+        if (contains_added_token(bpe, buffer, buffer + length) != expect) {{
+            fprintf(stderr, "added token case failed: length %zu, wanted %s\\n", length, expect ? "hit" : "miss");
+            failed = 1;
+        }}
+        free(buffer);
+    }}
+
     int main(void) {{
         classes['A'] = 0x01;
         classes['a'] = 0x02;
@@ -77,6 +87,19 @@ _DECODER_PROBE = textwrap.dedent(
         check("\\xF4\\x90\\x80\\x80", 4, 0, 0);
         check("\\xF5\\x80\\x80\\x80", 4, 0, 0);
         check("\\xFF", 1, 0, 0);
+        static const uint32_t offsets[] = {{0, 2, 5, 8}};
+        static const unsigned char tokens[] = "Q\\0[AB[AX";
+        Bpe bpe = {{.added_offsets = (const unsigned char *)offsets, .added_tokens = tokens}};
+        if (index_added_tokens(&bpe, 3, sizeof(tokens) - 1) != 0)
+            return 1;
+        check_added(&bpe, "", 0, 0);
+        check_added(&bpe, "[", 1, 0);
+        check_added(&bpe, "[A", 2, 0);
+        check_added(&bpe, "[AA", 3, 0);
+        check_added(&bpe, "[AB", 3, 1);
+        check_added(&bpe, "x[AX", 4, 1);
+        check_added(&bpe, "Q", 1, 0);
+        check_added(&bpe, "Q\\0", 2, 1);
         return failed;
     }}
     """
@@ -130,6 +153,22 @@ def test_native_unicode_classes_match_hf_across_all_code_points():
     expected[ord(" ")] |= 64
     expected[ord("/")] |= 128
     assert native_packed_bpe._unicode_table() == bytes(expected)
+
+
+def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):
+    byte_bpe.backend_tokenizer.add_special_tokens(
+        [AddedToken(text, normalized=False, special=True) for text in ("[TAG]long", "#", "©", "Q\0")]
+    )
+    misses = ["[TAX]", "tail[TA", "☃TéAG", "☂TAG", "tail☃TA", "tailQ", "Qà", "x[eos>"]
+    hits = ["[TAG] on the left", "x<eos>y", "tail[TAG]", "漢[TAG]long字", "a☃TAGβ", "x#y", "x©y", "tailQ\0"]
+    texts = misses + hits
+    expected = byte_bpe(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        encoded, declined = native(texts)
+        assert declined == list(range(len(misses), len(texts)))
+        assert encoded[: len(misses)] == expected[: len(misses)]
+        assert encode_packed_bpe(byte_bpe, texts, use_native=True) == expected
 
 
 @pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
@@ -246,7 +285,7 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
     assert caplog.text.count("native buffer exhausted") == 1
 
 
-def test_packed_bpe_declines_malformed_utf8_without_reading_past_the_buffer(tmp_path):
+def test_packed_bpe_bounds_utf8_and_added_token_reads(tmp_path):
     if shutil.which("gcc") is None or shutil.which("python3-config") is None:
         pytest.skip("the decoder probe needs gcc and python3-config")
     source = Path(native_packed_bpe.__file__).with_suffix(".c")

@@ -174,6 +174,39 @@ def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):
         assert encode_packed_bpe(texts) == expected
 
 
+@pytest.mark.parametrize(("split_special_tokens", "num_proc"), [(False, 1), (True, 1), (False, 2)])
+def test_packed_bpe_delegates_non_special_added_tokens(byte_bpe, tmp_path, split_special_tokens, num_proc):
+    byte_bpe.backend_tokenizer.add_tokens(
+        [AddedToken(text, normalized=False, special=False) for text in ("<think>", "[TAG]long", "TAG]longx")]
+    )
+    byte_bpe.split_special_tokens = split_special_tokens
+    misses = ["<thin", "x<Think>y", "[TA", "left TAG]long"]
+    hits = ["x<think>y", "[TAG]longx", "xTAG]longxy", "[TAG]"]
+    texts = misses + hits
+    expected = byte_bpe(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    assert byte_bpe.convert_tokens_to_ids("<think>") in expected[len(misses)]
+    assert byte_bpe.convert_tokens_to_ids("[TAG]long") in expected[len(misses) + 1]
+    assert (expected[-1] == [byte_bpe.convert_tokens_to_ids("[TAG]")]) is not split_special_tokens
+
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=num_proc) as native:
+        assert native is not None
+        encoded, declined = native(texts)
+        assert declined == list(range(len(misses), len(texts)))
+        assert encoded[: len(misses)] == expected[: len(misses)]
+        assert encode_packed_bpe(texts) == expected
+
+
+def test_packed_bpe_preserves_special_token_splitting_after_retagging(byte_bpe, tmp_path):
+    byte_bpe.backend_tokenizer.add_tokens([AddedToken("[TAG]", normalized=False, special=False)])
+    byte_bpe.split_special_tokens = True
+    texts = ["x[TAG]y"]
+    expected = byte_bpe(texts, add_special_tokens=False)["input_ids"]
+    assert byte_bpe.convert_tokens_to_ids("[TAG]") not in expected[0]
+
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=2) as native:
+        assert encode_packed_bpe(texts, tokenizer=byte_bpe if native is None else None) == expected
+
+
 @pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
 def test_packed_bpe_map_matches_hf_and_packs_the_same_rows(byte_bpe, tmp_path, append_eos, strategy, monkeypatch):
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 687

@@ -39,7 +39,7 @@ _MODEL_OPTIONS = {
     "byte_fallback": False,
     "ignore_merges": True,
 }
-_ADDED_OPTIONS = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+_ADDED_OPTIONS = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
 _PROPERTIES = (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+", r"\p{L}+", r"\p{N}+", r"\s+")
 _PROBE = (" ABCDef hiJK /!\r\n\r/\t   z", "e\u0301 é ǅ Ⅷ١ 一 𐐀𐐨😀", "\x00a\x01 \u00a0\u2003\n \v")
 
@@ -49,13 +49,15 @@ type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
 _encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode | None] | None] = ContextVar("packed_bpe", default=None)
 
 
-def _supported_state(tokenizer: PreTrainedTokenizerFast) -> dict | None:
+def _supported_state(tokenizer: PreTrainedTokenizerFast, *, for_fork: bool) -> dict | None:
     if type(tokenizer) is not PreTrainedTokenizerFast:
         return None
     state = json.loads(tokenizer.backend_tokenizer.to_str())
     model = state["model"]
     split = {"type": "Split", "pattern": {"Regex": _PATTERN}, "behavior": "Isolated", "invert": False}
     post_processor = state["post_processor"]
+    # Serialization can lose stale special-token membership on a token retagged as ordinary.
+    require_special = for_fork and tokenizer.split_special_tokens
     if (
         state["version"] != "1.0"
         or state["normalizer"] is not None
@@ -63,7 +65,9 @@ def _supported_state(tokenizer: PreTrainedTokenizerFast) -> dict | None:
         or (post_processor is not None and post_processor["type"] != "ByteLevel")
         or {k: v for k, v in model.items() if k not in ("vocab", "merges")} != _MODEL_OPTIONS
         or any(
-            not item["content"] or {k: v for k, v in item.items() if k not in ("id", "content")} != _ADDED_OPTIONS
+            not item["content"]
+            or (require_special and not item["special"])
+            or {k: v for k, v in item.items() if k not in ("id", "content", "special")} != _ADDED_OPTIONS
             for item in state["added_tokens"]
         )
     ):
@@ -121,6 +125,7 @@ def _vocabulary_tables(model: dict) -> tuple[bytes, bytes, bytes]:
 def _added_token_tables(state: dict) -> tuple[bytes, bytes]:
     offsets = array("I", [0])
     literals = []
+    # HF can skip special matches, but it cannot extract any added token without its raw literal.
     for token in sorted(item["content"].encode() for item in state["added_tokens"]):
         # A hit on a shorter token already delegates any overlapping match to Hugging Face.
         if not literals or not token.startswith(literals[-1]):
@@ -174,7 +179,7 @@ def prepare_packed_bpe(
         try:
             if num_proc > 1 and multiprocess.get_start_method() != "fork":
                 logger.debug("Native packed-text BPE requires fork workers; using Hugging Face tokenization")
-            elif (state := _supported_state(tokenizer)) is not None:
+            elif (state := _supported_state(tokenizer, for_fork=num_proc > 1)) is not None:
                 compiler = shutil.which("gcc")
                 if compiler is None:
                     raise FileNotFoundError("gcc not found")

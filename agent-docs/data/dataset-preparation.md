@@ -77,12 +77,13 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-Packed raw-text bakes with the `hf` backend can use native byte-level BPE when the loaded tokenizer
-uses the supported Tekken split and BPE settings. Halo builds the encoder in run scratch with GCC before
-starting map workers. Fork workers inherit the native encoder and a private copy of the Hugging Face tokenizer.
-If setup fails or the tokenizer differs, the bake uses Hugging Face. Rows with a complete
-added-token match or a piece that exceeds the native merge limit also use Hugging Face. EOS, masks and packing
-follow the same rules on both paths.
+Packed raw-text bakes with the `hf` backend can use native byte-level BPE with the supported Tekken split
+and BPE settings, as in Mistral Small 4 and Nemotron 3.5 Lightning. Halo builds the encoder in run scratch with
+GCC before starting map workers. Fork workers inherit it and a private copy of the Hugging Face tokenizer.
+If setup fails or the tokenizer differs, the bake uses Hugging Face. Forked maps also use Hugging Face when the
+tokenizer both splits special tokens and defines ordinary added tokens. A complete added-token literal or a piece
+that exceeds the native merge limit sends the whole document to Hugging Face. EOS, masks and packing follow the
+same rules on both paths.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

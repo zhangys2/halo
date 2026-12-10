@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 import multiprocess
-from tokenizers import Regex
+from tokenizers import PreTokenizedString, Regex
 from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
 
@@ -78,9 +78,12 @@ def _unicode_table() -> bytes:
         for start in range(low, high, 16384):
             text = "".join(map(chr, range(start, min(start + 16384, high))))
             for bit, splitter in enumerate(splitters):
-                for _, (first, last) in splitter.pre_tokenize_str(text):
-                    for codepoint in range(start + first, start + last):
-                        classes[codepoint] |= 1 << bit
+                split = PreTokenizedString(text)
+                splitter.pre_tokenize(split)
+                # The matched characters give the table indices without converting byte offsets to character offsets.
+                for matched, _, _ in split.get_splits(offset_type="byte"):
+                    for char in matched:
+                        classes[ord(char)] |= 1 << bit
     classes[ord("\r")] |= 32
     classes[ord("\n")] |= 32
     classes[ord(" ")] |= 64

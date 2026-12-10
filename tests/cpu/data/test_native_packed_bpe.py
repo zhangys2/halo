@@ -115,6 +115,23 @@ def byte_bpe():
     return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
 
 
+def test_native_unicode_classes_match_hf_across_all_code_points():
+    expected = bytearray(0x110000)
+    for bit, pattern in enumerate(native_packed_bpe._PROPERTIES):
+        splitter = Split(Regex(pattern), "removed", invert=True)
+        for low, high in ((0, 0xD800), (0xE000, len(expected))):
+            for start in range(low, high, 16384):
+                text = "".join(map(chr, range(start, min(start + 16384, high))))
+                for _, (first, last) in splitter.pre_tokenize_str(text):
+                    for point in range(start + first, start + last):
+                        expected[point] |= 1 << bit
+    expected[ord("\r")] |= 32
+    expected[ord("\n")] |= 32
+    expected[ord(" ")] |= 64
+    expected[ord("/")] |= 128
+    assert native_packed_bpe._unicode_table() == bytes(expected)
+
+
 @pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
 def test_packed_bpe_map_matches_hf_and_packs_the_same_rows(byte_bpe, tmp_path, append_eos, strategy, monkeypatch):
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 687

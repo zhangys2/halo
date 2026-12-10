@@ -15,6 +15,7 @@ from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import blank_conversation, build_rejection_row, is_valid_example
 from halo.data.pipeline.text_rows import build_chat_row_processor
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
 from halo.data.turn_markers import resolve_eos_token_ids
@@ -217,6 +218,38 @@ def test_packed_raw_text_preserves_order_eos_and_untruncated_documents(packed_te
     assert result.data.schema.field("input_ids").type.value_type == pa.int32()
     assert result.data.schema.field("attention_mask").type.value_type == pa.int8()
     assert f"Filtered out {len(documents) - len(expected)}/{len(documents)} examples" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "documents",
+    [
+        pytest.param(["", "a", "b a", "b"], id="leading"),
+        pytest.param(["a", "b a", "b", None], id="trailing"),
+        pytest.param([None, "a", "b a", "b", ""], id="both-edges"),
+        pytest.param(["a", "", "b a", None, "b"], id="middle"),
+        pytest.param(["", None, ""], id="all-rejected"),
+        pytest.param(["a", "b a", "b"], id="none-rejected"),
+    ],
+)
+def test_packed_raw_text_rejection_matches_stock(packed_text_tokenizer, documents, monkeypatch):
+    dataset = Dataset.from_dict({"text": documents})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=4, pack_sequences=True, num_proc=1
+    )
+
+    if not any(documents):
+        with monkeypatch.context() as patch:
+            patch.setattr(tokenization, "PreTrainedTokenizerFast", ())
+            with pytest.raises(ValueError, match="Every example in the 'train' split was dropped.*3 → 0") as stock:
+                tokenize_dataset(dataset, packed_text_tokenizer, config)
+        with pytest.raises(ValueError) as batched:
+            tokenize_dataset(dataset, packed_text_tokenizer, config)
+        assert str(batched.value) == str(stock.value)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(tokenization, "PreTrainedTokenizerFast", ())
+            stock = tokenize_dataset(dataset, packed_text_tokenizer, config)
+        assert tokenize_dataset(dataset, packed_text_tokenizer, config)[:] == stock[:]
 
 
 def test_packed_raw_text_empty_split_is_not_treated_as_all_rejected(packed_text_tokenizer):

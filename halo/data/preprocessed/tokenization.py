@@ -131,7 +131,8 @@ def _drop_rejected_rows(
             # The packed-text map emits either [0] or a nonempty all-ones mask; never decode its token lists here.
             first_mask = pc.list_element(tokenized.with_format("arrow")["attention_mask"], 0)
             if pc.min(first_mask).as_py() == 0:
-                tokenized = tokenized.select(pc.indices_nonzero(first_mask).to_numpy())
+                # Row offsets fit in int64, and Dataset.select's contiguous slice path needs signed indices.
+                tokenized = tokenized.select(pc.indices_nonzero(first_mask).to_numpy().view("int64"))
     else:
         tokenized = coordinated_filter(
             tokenized,

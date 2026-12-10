@@ -9,13 +9,15 @@ enum {
     MAX_PIECE_BYTES = 128
 };
 
+enum { TEKKEN, O200K, SENTENCEPIECE };
+
 typedef struct {
     PyObject *buffers;
     const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
     uint32_t *words, *pairs;
-    uint32_t bytes[256], added_starts[257];
+    uint32_t bytes[256], ascii[128], added_starts[257];
     size_t word_mask, pair_mask;
-    int o200k;
+    int profile;
 } Bpe;
 
 typedef struct {
@@ -26,6 +28,15 @@ typedef struct {
 typedef struct {
     uint32_t id, rank;
 } Symbol;
+
+typedef struct {
+    uint32_t id, rank, prev, next;
+} MergeNode;
+
+typedef struct {
+    MergeNode *nodes;
+    size_t capacity;
+} MergeScratch;
 
 static uint32_t read_u32(const unsigned char *buffer, size_t index) {
     uint32_t value;
@@ -108,18 +119,43 @@ static int index_added_tokens(Bpe *bpe, uint32_t count, size_t size) {
     return 0;
 }
 
+static int index_alphabet(Bpe *bpe) {
+    const unsigned char hex[] = "0123456789ABCDEF";
+    for (unsigned int byte = 0; byte < 256; byte++) {
+        unsigned char escaped[] = {'<', '0', 'x', hex[byte >> 4], hex[byte & 15], '>'};
+        unsigned char key = (unsigned char)byte;
+        bpe->bytes[byte] = bpe->profile == SENTENCEPIECE ?
+            word_at(bpe, escaped, sizeof(escaped)) : word_at(bpe, &key, 1);
+        if (bpe->bytes[byte] == UINT32_MAX)
+            return -1;
+    }
+    if (bpe->profile == SENTENCEPIECE) {
+        for (unsigned int byte = 0; byte < 128; byte++) {
+            unsigned char key = (unsigned char)byte;
+            uint32_t id = word_at(bpe, &key, 1);
+            bpe->ascii[byte] = id == UINT32_MAX ? bpe->bytes[byte] : id;
+        }
+        bpe->ascii[' '] = word_at(bpe, (const unsigned char *)"\xE2\x96\x81", 3);
+        if (bpe->ascii[' '] == UINT32_MAX)
+            return -1;
+    }
+    return 0;
+}
+
 static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
     Py_ssize_t offset_size, vocab_size, merge_size, class_size, added_offset_size, added_size;
-    int o200k;
-    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#p", &offsets, &offset_size, &vocab, &vocab_size,
+    int profile;
+    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#i", &offsets, &offset_size, &vocab, &vocab_size,
                          &merges, &merge_size, &classes, &class_size, &added_offsets, &added_offset_size,
-                         &added_tokens, &added_size, &o200k))
+                         &added_tokens, &added_size, &profile))
         return NULL;
-    if (offset_size < 4 || offset_size % 4 || merge_size % 12 || class_size != 0x110000 ||
+    if (profile < TEKKEN || profile > SENTENCEPIECE ||
+        offset_size < 4 || offset_size % 4 || merge_size % 12 ||
+        class_size != (profile == SENTENCEPIECE ? 0 : 0x110000) ||
         added_offset_size < 4 || added_offset_size % 4 || added_offset_size / 4 >= UINT32_MAX ||
         offset_size / 4 >= UINT32_MAX || merge_size / 12 >= UINT32_MAX) {
-        PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE tables");
+        PyErr_SetString(PyExc_ValueError, "Invalid native BPE tables");
         return NULL;
     }
     size_t vocab_count = (size_t)offset_size / 4 - 1, merge_count = (size_t)merge_size / 12;
@@ -133,9 +169,9 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     bpe->classes = classes;
     bpe->added_offsets = added_offsets;
     bpe->added_tokens = added_tokens;
-    bpe->o200k = o200k;
+    bpe->profile = profile;
     if (index_added_tokens(bpe, (uint32_t)(added_offset_size / 4 - 1), (size_t)added_size) < 0) {
-        PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE added-token table");
+        PyErr_SetString(PyExc_ValueError, "Invalid native BPE added-token table");
         goto fail;
     }
     size_t word_capacity = table_capacity(vocab_count), pair_capacity = table_capacity(merge_count);
@@ -158,12 +194,8 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
             slot = (slot + 1) & bpe->word_mask;
         bpe->words[slot] = id + 1;
     }
-    for (unsigned int byte = 0; byte < 256; byte++) {
-        unsigned char key = (unsigned char)byte;
-        bpe->bytes[byte] = word_at(bpe, &key, 1);
-        if (bpe->bytes[byte] == UINT32_MAX)
-            goto invalid;
-    }
+    if (index_alphabet(bpe) < 0)
+        goto invalid;
     for (uint32_t rank = 0; rank < merge_count; rank++) {
         size_t index = (size_t)rank * 3;
         uint32_t left = read_u32(merges, index), right = read_u32(merges, index + 1);
@@ -177,7 +209,7 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     goto fail;
 
 invalid:
-    PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE vocabulary or merges");
+    PyErr_SetString(PyExc_ValueError, "Invalid native BPE vocabulary or merges");
 fail:
     free_bpe(bpe);
     return NULL;
@@ -227,6 +259,125 @@ static int encode_piece(const Bpe *bpe, const unsigned char *text, size_t length
         if (append_id(output, symbols[i].id) < 0)
             return -1;
     return 0;
+}
+
+static void sift_merge_down(uint64_t *heap, size_t count, size_t pos, uint64_t key) {
+    for (size_t child = 4 * pos + 1; child < count; child = 4 * pos + 1) {
+        size_t best = child;
+        for (size_t i = child + 1; i < count && i < child + 4; i++)
+            if (heap[i] < heap[best])
+                best = i;
+        if (heap[best] >= key)
+            break;
+        heap[pos] = heap[best];
+        pos = best;
+    }
+    heap[pos] = key;
+}
+
+static void push_merge(const Bpe *bpe, MergeNode *nodes, uint32_t left, uint64_t *heap, size_t *count) {
+    uint32_t right = nodes[left].next;
+    uint32_t rank = right == UINT32_MAX ? 0 : bpe->pairs[pair_slot(bpe, nodes[left].id, nodes[right].id)];
+    nodes[left].rank = rank;
+    if (!rank)
+        return;
+    uint64_t key = ((uint64_t)rank << 32) | left;
+    size_t pos = (*count)++;
+    while (pos && heap[(pos - 1) / 4] > key) {
+        heap[pos] = heap[(pos - 1) / 4];
+        pos = (pos - 1) / 4;
+    }
+    heap[pos] = key;
+}
+
+static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text, size_t length,
+                                      MergeScratch *scratch) {
+    if (!length)
+        return PyList_New(0);
+    if (length >= UINT32_MAX || length > SIZE_MAX / (sizeof(MergeNode) + 2 * sizeof(uint64_t)))
+        Py_RETURN_NONE;
+    if (length > scratch->capacity) {
+        // At most one seed per symbol and two new candidates per merge, with one pop per merge.
+        MergeNode *nodes = PyMem_Realloc(scratch->nodes, length * (sizeof(*nodes) + 2 * sizeof(uint64_t)));
+        if (!nodes)
+            return PyErr_NoMemory();
+        scratch->nodes = nodes;
+        scratch->capacity = length;
+    }
+    MergeNode *nodes = scratch->nodes;
+    uint64_t *heap = (uint64_t *)(nodes + scratch->capacity);
+    uint32_t count = 0;
+    const unsigned char *limit = text + length;
+    // Python's UTF-8 export is valid. ASCII space is replaced by ▁ before symbol lookup.
+    for (const unsigned char *cursor = text; cursor < limit;) {
+        unsigned char first = *cursor;
+        if (first < 0x80) {
+            nodes[count++].id = bpe->ascii[first];
+            cursor++;
+            continue;
+        }
+        size_t width = first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+        uint32_t id = word_at(bpe, cursor, width);
+        const unsigned char *end = cursor + width;
+        if (id != UINT32_MAX) {
+            nodes[count++].id = id;
+            cursor = end;
+        } else {
+            // All byte IDs were checked at build time, so HF's fused unknown path is unreachable.
+            while (cursor < end)
+                nodes[count++].id = bpe->bytes[*cursor++];
+        }
+    }
+
+    size_t queued = 0;
+    for (uint32_t i = 0; i + 1 < count; i++) {
+        uint32_t rank = bpe->pairs[pair_slot(bpe, nodes[i].id, nodes[i + 1].id)];
+        nodes[i].rank = rank;
+        nodes[i].prev = i - 1;
+        nodes[i].next = i + 1;
+        if (rank)
+            heap[queued++] = ((uint64_t)rank << 32) | i;
+    }
+    nodes[count - 1].rank = 0;
+    nodes[count - 1].prev = count - 2;
+    nodes[count - 1].next = UINT32_MAX;
+    for (size_t i = (queued + 2) / 4; i > 0; i--)
+        sift_merge_down(heap, queued, i - 1, heap[i - 1]);
+
+    while (queued) {
+        uint64_t best = heap[0];
+        uint64_t last = heap[--queued];
+        if (queued)
+            sift_merge_down(heap, queued, 0, last);
+        uint32_t left = (uint32_t)best, rank = (uint32_t)(best >> 32);
+        // A surviving pair only grows, so a stale candidate cannot still name its result.
+        if (nodes[left].rank != rank)
+            continue;
+        uint32_t right = nodes[left].next, after = nodes[right].next;
+        nodes[left].id = read_u32(bpe->merges, (size_t)(rank - 1) * 3 + 2);
+        nodes[left].next = after;
+        nodes[right].rank = 0;
+        if (after != UINT32_MAX)
+            nodes[after].prev = left;
+        if (nodes[left].prev != UINT32_MAX)
+            push_merge(bpe, nodes, nodes[left].prev, heap, &queued);
+        push_merge(bpe, nodes, left, heap, &queued);
+        count--;
+    }
+
+    PyObject *output = PyList_New(count);
+    if (!output)
+        return NULL;
+    uint32_t index = 0;
+    for (uint32_t i = 0; i != UINT32_MAX; i = nodes[i].next) {
+        PyObject *id = PyLong_FromUnsignedLong(nodes[i].id);
+        if (!id) {
+            Py_DECREF(output);
+            return NULL;
+        }
+        PyList_SET_ITEM(output, index++, id);
+    }
+    return output;
 }
 
 static inline __attribute__((always_inline)) int read_character(const Bpe *bpe, const unsigned char *text,
@@ -345,17 +496,17 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
             if (!end)
                 return NULL;
             if (end > first.end)
-                return bpe->o200k ? contraction_end(end, limit) : end;
+                return bpe->profile == O200K ? contraction_end(end, limit) : end;
         }
         const unsigned char *end = word_end(bpe, start, limit, need_lower);
         if (!end)
             return NULL;
         if (end > start)
-            return bpe->o200k ? contraction_end(end, limit) : end;
+            return bpe->profile == O200K ? contraction_end(end, limit) : end;
     }
     if (first.flags & NUMBER) {
         const unsigned char *end = first.end;
-        for (int count = 1; bpe->o200k && count < 3 && end < limit; count++) {
+        for (int count = 1; bpe->profile == O200K && count < 3 && end < limit; count++) {
             if (read_character(bpe, end, limit, &c))
                 return NULL;
             if (!(c.flags & NUMBER))
@@ -424,7 +575,7 @@ static int contains_added_token(const Bpe *bpe, const unsigned char *text, const
     return 0;
 }
 
-static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
+static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj, MergeScratch *scratch) {
     Py_ssize_t size;
     const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
     if (!text) {
@@ -436,6 +587,8 @@ static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
     const unsigned char *limit = text + size;
     if (contains_added_token(bpe, text, limit))
         Py_RETURN_NONE;
+    if (bpe->profile == SENTENCEPIECE)
+        return encode_sentencepiece(bpe, text, (size_t)size, scratch);
     PyObject *output = PyList_New(0);
     if (output) {
         for (const unsigned char *start = text; start < limit;) {
@@ -475,12 +628,13 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
         Py_DECREF(output);
         return NULL;
     }
+    MergeScratch scratch = {0};
     for (Py_ssize_t i = 0; i < size; i++) {
         PyObject *text = PyList_GetItem(texts, i);
         if (!text)
             goto fail;
         Py_INCREF(text);
-        PyObject *ids = encode_document(bpe, text);
+        PyObject *ids = encode_document(bpe, text, &scratch);
         Py_DECREF(text);
         if (ids == Py_None) {
             Py_DECREF(ids);
@@ -497,9 +651,11 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
             goto fail;
         PyList_SET_ITEM(output, i, ids);
     }
+    PyMem_Free(scratch.nodes);
     return Py_BuildValue("NN", output, declined);
 
 fail:
+    PyMem_Free(scratch.nodes);
     Py_DECREF(output);
     Py_DECREF(declined);
     return NULL;

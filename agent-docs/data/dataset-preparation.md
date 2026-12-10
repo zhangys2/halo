@@ -77,13 +77,15 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-Packed raw-text bakes with the `hf` backend can use native byte-level BPE with the supported Tekken and
-o200k split rules. Halo selects the rule from the live tokenizer's serialized settings and builds the
-encoder in run scratch with GCC before starting map workers. Fork workers inherit it and a private copy
+Packed raw-text bakes with the `hf` backend can use native BPE for the Tekken and o200k byte-level rules and
+Gemma 4's SentencePiece profile. Halo selects the path from the live tokenizer's serialized settings and builds
+the encoder in run scratch with GCC before starting map workers. Fork workers inherit it and a private copy
 of the Hugging Face tokenizer.
+
 If setup fails or the tokenizer differs, the bake uses Hugging Face. Forked maps also use Hugging Face when the
-tokenizer both splits special tokens and defines ordinary added tokens. A complete added-token literal or a piece
-that exceeds the native merge limit sends the whole document to Hugging Face. Both paths encode with
+tokenizer both splits special tokens and defines ordinary added tokens. A complete added-token literal or a byte-level
+piece that exceeds the native merge limit sends the whole document to Hugging Face. The SentencePiece path requires
+the full byte-fallback alphabet and merges over the whole normalized document. All paths encode with
 `add_special_tokens=False`, so a BOS in a tokenizer's post-processing template does not enter the baked
 document. EOS appending, masks and packing follow the same rules on both paths.
 

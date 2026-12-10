@@ -1,4 +1,4 @@
-"""Packed raw-text parity with the Hugging Face byte-level BPE pipeline."""
+"""Packed raw-text parity with Hugging Face BPE."""
 
 import copy
 import os
@@ -17,7 +17,7 @@ import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 from tokenizers import AddedToken, Regex, Tokenizer
 from tokenizers.models import BPE
-from tokenizers.normalizers import NFKC
+from tokenizers.normalizers import NFKC, Replace
 from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
 from tokenizers.processors import ByteLevel as ByteLevelProcessor
 from tokenizers.processors import TemplateProcessing
@@ -140,7 +140,7 @@ _SPLITTER_PROBE = textwrap.dedent(
         if (!classes || fread(classes, 1, 0x110000, classes_file) != 0x110000)
             return 4;
         fclose(classes_file);
-        Bpe bpe = {{.classes = classes, .o200k = 1}};
+        Bpe bpe = {{.classes = classes, .profile = O200K}};
         uint32_t length;
         while (fread(&length, sizeof(length), 1, stdin) == 1) {{
             unsigned char *text = malloc(length ? length : 1);
@@ -188,6 +188,56 @@ def byte_bpe():
         [AddedToken(token, normalized=False, special=True) for token in ("<eos>", "[TAG]", "☃TAG")]
     )
     return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+
+
+def _sentencepiece_tokenizer(*, missing_byte=False):
+    pieces = ["<unk>", "<eos>", "a", "b", "▁", "aa", "aaa", "ab", "▁a", "▁▁", "<0xF4><0x8F>"]
+    pieces.extend(f"<0x{byte:02X}>" for byte in range(256) if not (missing_byte and byte == 0xF4))
+    merges = [("aa", "a"), ("a", "a"), ("▁", "a"), ("▁", "▁")]
+    if not missing_byte:
+        merges.append(("<0xF4>", "<0x8F>"))
+    backend = Tokenizer(
+        BPE(
+            {piece: idx for idx, piece in enumerate(pieces)},
+            merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+        )
+    )
+    backend.normalizer = Replace(" ", "▁")
+    backend.pre_tokenizer = Split(" ", "merged_with_previous")
+    backend.post_processor = TemplateProcessing(single="$A", pair="$A $B:1")
+    backend.add_special_tokens([AddedToken("<eos>", normalized=False, special=True)])
+    return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+
+
+@pytest.mark.parametrize("split_special", [False, True])
+def test_sentencepiece_packed_bpe_matches_hf(split_special, tmp_path):
+    tokenizer = _sentencepiece_tokenizer()
+    tokenizer.split_special_tokens = split_special
+    texts = ["", "ab", "aaaaa", "  ▁a", "a\x00\U0010ffff\U0010fffeé", "a" * 65537, "x<eos>y"]
+    expected = tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=2) as native:
+        assert native is not None
+        ids, declined = native(texts)
+        assert declined == [6]
+        assert ids[:-1] == expected[:-1]
+        assert encode_packed_bpe(texts) == expected
+
+
+@pytest.mark.parametrize("unsupported", ["normalizer", "missing_byte"])
+def test_sentencepiece_refuses_an_unmatched_profile(unsupported, tmp_path):
+    tokenizer = _sentencepiece_tokenizer(missing_byte=unsupported == "missing_byte")
+    if unsupported == "normalizer":
+        tokenizer.backend_tokenizer.normalizer = Replace(" ", "_")
+    texts = ["a ▁a", "\U0010ffff\U0010fffe a"]
+    expected = tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is None
+        assert encode_packed_bpe(texts, tokenizer=tokenizer) == expected
 
 
 def _o200k_tokenizer(tokenizer, *, template=False):

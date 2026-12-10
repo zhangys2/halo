@@ -1,6 +1,7 @@
 """Optional native encoder for the isolated Tekken split followed by byte-level BPE."""
 
 import contextlib
+import copy
 import functools
 import importlib.util
 import json
@@ -44,8 +45,8 @@ _PROBE = (" ABCDef hiJK /!\r\n\r/\t   z", "e\u0301 é ǅ Ⅷ١ 一 𐐀𐐨😀"
 
 type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
 
-# Fork workers inherit the immutable state, but the tokenizer stays the only model in the map's pickle.
-_encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode] | None] = ContextVar("packed_bpe", default=None)
+# Fork workers inherit both encoders; a native failure disables only the native one in that worker.
+_encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode | None] | None] = ContextVar("packed_bpe", default=None)
 
 
 def _supported_state(tokenizer: PreTrainedTokenizerFast) -> dict | None:
@@ -168,7 +169,7 @@ def prepare_packed_bpe(
     tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int
 ) -> Iterator[_Encode | None]:
     """Compile and check one optional encoder before this map forks its workers."""
-    native = None
+    native = fallback = None
     if tokenizer is not None:
         try:
             if num_proc > 1 and multiprocess.get_start_method() != "fork":
@@ -178,35 +179,36 @@ def prepare_packed_bpe(
                 if compiler is None:
                     raise FileNotFoundError("gcc not found")
                 candidate = _build_encoder(compiler, state, scratch_dir)
+                # A live caller's Rust tokenizer may be locked by another thread when the workers fork.
+                probe_tokenizer = copy.deepcopy(tokenizer) if num_proc > 1 else tokenizer
                 probe = list(_PROBE)
                 actual, declined = candidate(probe)
-                if declined or actual != _encode_hf(tokenizer, probe):
+                if declined or actual != _encode_hf(probe_tokenizer, probe):
                     raise ValueError("Native BPE disagrees with Hugging Face on the startup probe")
-                native = candidate
+                native, fallback = candidate, probe_tokenizer
                 logger.info("Using native byte-level BPE for packed text")
         except Exception as exc:
             logger.warning("Native packed-text BPE unavailable (%s); using Hugging Face tokenization", exc)
-    binding = _encoder.set((tokenizer, native) if tokenizer is not None and native is not None else None)
+    binding = _encoder.set((fallback, native) if fallback is not None else None)
     try:
         yield native
     finally:
         _encoder.reset(binding)
 
 
-def uses_packed_bpe(tokenizer: PreTrainedTokenizerFast) -> bool:
-    """Check the live tokenizer before datasets pickles it into an equivalent worker copy."""
+def encode_packed_bpe(texts: list[str], *, tokenizer: PreTrainedTokenizerFast | None = None) -> list[list[int]]:
+    """Encode with the prepared encoder, or with HF when given an explicit tokenizer."""
+    if tokenizer is not None:
+        return _encode_hf(tokenizer, texts)
     binding = _encoder.get()
-    return binding is not None and binding[0] is tokenizer
-
-
-def encode_packed_bpe(tokenizer: PreTrainedTokenizerFast, texts: list[str], *, use_native: bool) -> list[list[int]]:
-    """Encode without added wrappers or truncation, delegating declined rows to the existing HF path."""
-    binding = _encoder.get() if use_native else None
-    if binding is not None:
+    if binding is None:
+        raise RuntimeError("No inherited packed BPE encoder; run prepare_packed_bpe before forking map workers")
+    tokenizer, native = binding
+    if native is not None:
         try:
-            encoded, declined = binding[1](texts)
+            encoded, declined = native(texts)
         except Exception as exc:
-            _encoder.set(None)
+            _encoder.set((tokenizer, None))
             logger.warning("Native packed-text BPE failed (%s); using Hugging Face tokenization", exc)
         else:
             if declined:

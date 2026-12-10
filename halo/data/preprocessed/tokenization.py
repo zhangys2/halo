@@ -33,7 +33,7 @@ from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_examp
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, uses_packed_bpe
+from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -193,10 +193,10 @@ def _row_processor(
 
 
 def _tokenize_packed_text_batch(
-    texts: list[object], *, tokenizer: PreTrainedTokenizerFast, eos_id: int | None, use_native: bool
+    texts: list[object], *, tokenizer: PreTrainedTokenizerFast | None, eos_id: int | None
 ) -> dict[str, list[list[int]]]:
     valid_texts = [text for text in texts if isinstance(text, str) and text]
-    encodings = iter(encode_packed_bpe(tokenizer, valid_texts, use_native=use_native) if valid_texts else ())
+    encodings = iter(encode_packed_bpe(valid_texts, tokenizer=tokenizer) if valid_texts else ())
     rejection = build_rejection_row()
     input_ids, attention_mask = [], []
     for text in texts:
@@ -291,9 +291,8 @@ def tokenize_dataset(
         processor = (
             functools.partial(
                 _tokenize_packed_text_batch,
-                tokenizer=tokenizer,
+                tokenizer=tokenizer if native is None else None,
                 eos_id=tokenizer.eos_token_id if config.append_eos else None,
-                use_native=native is not None and uses_packed_bpe(tokenizer),
             )
             if batched_packed_text
             else _row_processor(config, tokenizer, eos_token_ids)
@@ -303,6 +302,7 @@ def tokenize_dataset(
             processor,
             desc=f"tokenizing {split_name}",
             num_proc=resolve_map_num_proc(config.num_proc),
+            cache_key_extras={"tokenizer": tokenizer} if native is not None else None,
             # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
             remove_columns=list(dataset.column_names),
             **map_kwargs,

@@ -6,7 +6,10 @@ import shutil
 import subprocess
 import sysconfig
 import textwrap
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
@@ -21,7 +24,7 @@ from transformers import PreTrainedTokenizerFast
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.preprocessed import native_packed_bpe, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, uses_packed_bpe
+from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.preprocessed.prepare_dataset_tool import bake
 from halo.data.preprocessed.tokenization import tokenize_dataset
 
@@ -168,7 +171,7 @@ def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):
         encoded, declined = native(texts)
         assert declined == list(range(len(misses), len(texts)))
         assert encoded[: len(misses)] == expected[: len(misses)]
-        assert encode_packed_bpe(byte_bpe, texts, use_native=True) == expected
+        assert encode_packed_bpe(texts) == expected
 
 
 @pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
@@ -206,11 +209,14 @@ def test_packed_bpe_map_matches_hf_and_packs_the_same_rows(byte_bpe, tmp_path, a
             calls = tmp_path / "encode-calls.txt"
             real_encode = tokenization.encode_packed_bpe
 
-            def recording(tokenizer, texts, *, use_native):
-                bound = native_packed_bpe._encoder.get() is not None
+            def recording(texts, *, tokenizer=None):
+                result = real_encode(texts, tokenizer=tokenizer)
+                binding = native_packed_bpe._encoder.get()
                 with calls.open("a") as handle:
-                    handle.write(f"{os.getpid()} {use_native} {bound}\n")
-                return real_encode(tokenizer, texts, use_native=use_native)
+                    handle.write(
+                        f"{os.getpid()} {tokenizer is None} {binding is not None and binding[1] is not None}\n"
+                    )
+                return result
 
             with monkeypatch.context() as patch:
                 patch.setattr(tokenization, "encode_packed_bpe", recording)
@@ -250,7 +256,7 @@ def test_packed_bpe_falls_back_without_changing_ids(byte_bpe, tmp_path, monkeypa
 
     with prepare_packed_bpe(byte_bpe, scratch_dir=str(scratch), num_proc=2) as native:
         assert native is None
-        assert encode_packed_bpe(byte_bpe, texts, use_native=uses_packed_bpe(byte_bpe)) == expected
+        assert encode_packed_bpe(texts, tokenizer=byte_bpe) == expected
 
     assert ("using Hugging Face tokenization" in caplog.text) is (compiler in {"missing", "fails", "bad-scratch"})
 
@@ -281,7 +287,7 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
     with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
         assert native is not None
         for _ in range(2):
-            assert encode_packed_bpe(byte_bpe, texts, use_native=True) == expected
+            assert encode_packed_bpe(texts) == expected
     assert caplog.text.count("native buffer exhausted") == 1
 
 
@@ -326,12 +332,81 @@ def test_packed_bpe_lone_surrogate_declines_one_call_and_keeps_native(byte_bpe, 
         with pytest.raises(TypeError) as oracle:
             byte_bpe(["hello", "\ud800"])
         with pytest.raises(TypeError) as observed:
-            encode_packed_bpe(byte_bpe, ["hello", "\ud800"], use_native=True)
+            encode_packed_bpe(["hello", "\ud800"])
         assert str(observed.value) == str(oracle.value)
-        assert uses_packed_bpe(byte_bpe)
         monkeypatch.setattr(native_packed_bpe, "_encode_hf", unexpected)
         expected = byte_bpe(["a later batch"], add_special_tokens=False)["input_ids"]
-        assert encode_packed_bpe(byte_bpe, ["a later batch"], use_native=True) == expected
+        assert encode_packed_bpe(["a later batch"]) == expected
+
+
+def test_forked_packed_map_inherits_a_private_fallback(byte_bpe, tmp_path, monkeypatch):
+    texts = ["abc aaaaa", "x<eos>y", "😀 [TAG] z", "short text"] * 64
+    expected = byte_bpe(texts, add_special_tokens=False)["input_ids"]
+    config = PreprocessingConfig(
+        model_name_or_path="fixture", mode="text", pack_sequences=True, append_eos=False, num_proc=2
+    )
+
+    reducer = type(byte_bpe).__reduce_ex__
+    encode_hf = native_packed_bpe._encode_hf
+    parent = os.getpid()
+    snapshotting = False
+
+    def snapshot(tokenizer):
+        nonlocal snapshotting
+        snapshotting = True
+        try:
+            return copy.deepcopy(tokenizer)
+        finally:
+            snapshotting = False
+
+    def reject_callback_pickle(self, protocol):
+        if not snapshotting:
+            raise AssertionError("forked packed map pickled the callback tokenizer")
+        return reducer(self, protocol)
+
+    def reject_shared_fallback(tokenizer, texts):
+        if os.getpid() != parent and tokenizer is byte_bpe:
+            raise AssertionError("forked packed map used the caller's tokenizer")
+        return encode_hf(tokenizer, texts)
+
+    monkeypatch.setattr(native_packed_bpe, "copy", SimpleNamespace(deepcopy=snapshot))
+    monkeypatch.setattr(type(byte_bpe), "__reduce_ex__", reject_callback_pickle)
+    monkeypatch.setattr(native_packed_bpe, "_encode_hf", reject_shared_fallback)
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        actual = tokenize_dataset(Dataset.from_dict({"text": texts}), byte_bpe, config)
+    assert actual["input_ids"] == expected
+
+
+def test_packed_map_cache_distinguishes_inherited_tokenizers(byte_bpe, tmp_path, monkeypatch):
+    other = copy.deepcopy(byte_bpe)
+    byte_bpe.backend_tokenizer.add_special_tokens([AddedToken("[OLD]", normalized=False, special=True)])
+    other.backend_tokenizer.add_special_tokens([AddedToken("[NEW]", normalized=False, special=True)])
+    texts = ["[NEW]", "ordinary words"] * 64
+    config = PreprocessingConfig(
+        model_name_or_path="fixture", mode="text", pack_sequences=True, append_eos=False, num_proc=2
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    prepare = tokenization.prepare_packed_bpe
+
+    @contextmanager
+    def require_native(*args, **kwargs):
+        with prepare(*args, **kwargs) as native:
+            assert native is not None
+            yield native
+
+    monkeypatch.setattr(tokenization, "prepare_packed_bpe", require_native)
+    dataset = Dataset.from_dict({"text": texts})
+    expected = other(texts, add_special_tokens=False)["input_ids"]
+    stock = tokenize_dataset(dataset, byte_bpe, config)
+    assert stock["input_ids"] != expected
+    assert tokenize_dataset(dataset, other, config)["input_ids"] == expected
+
+    @wraps(Dataset._map_single)
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("map did not reuse the first tokenizer's cache")
+
+    monkeypatch.setattr(Dataset, "_map_single", staticmethod(unexpected))
+    assert tokenize_dataset(dataset, byte_bpe, config)["input_ids"] == stock["input_ids"]
 
 
 def test_packed_map_uses_the_requested_tokenizer_inside_another_bake(byte_bpe, tmp_path):

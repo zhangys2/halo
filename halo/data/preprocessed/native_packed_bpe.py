@@ -1,4 +1,4 @@
-"""Optional native encoder for the isolated Tekken split followed by byte-level BPE."""
+"""Optional native encoder for Tekken and o200k splits followed by byte-level BPE."""
 
 import contextlib
 import copy
@@ -23,11 +23,12 @@ from transformers import PreTrainedTokenizerFast
 
 logger = logging.getLogger(__name__)
 
-_PATTERN = (
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
-    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-)
+_LOWER_WORD = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+_UPPER_WORD = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+_SEPARATORS = r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+_CONTRACTION = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+_TEKKEN_PATTERN = _LOWER_WORD + "|" + _UPPER_WORD + r"|\p{N}" + _SEPARATORS
+_O200K_PATTERN = _LOWER_WORD + _CONTRACTION + "|" + _UPPER_WORD + _CONTRACTION + r"|\p{N}{1,3}" + _SEPARATORS
 _BYTE_LEVEL = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}
 _MODEL_OPTIONS = {
     "type": "BPE",
@@ -42,6 +43,7 @@ _MODEL_OPTIONS = {
 _ADDED_OPTIONS = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
 _PROPERTIES = (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+", r"\p{L}+", r"\p{N}+", r"\s+")
 _PROBE = (" ABCDef hiJK /!\r\n\r/\t   z", "e\u0301 é ǅ Ⅷ١ 一 𐐀𐐨😀", "\x00a\x01 \u00a0\u2003\n \v")
+_O200K_PROBE = ("ABC'S e'ſ we'rE YOU'vE I'M He'Ll we'D x'T x'K ①Ⅲ٢３４",)
 
 type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
 
@@ -49,20 +51,37 @@ type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
 _encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode | None] | None] = ContextVar("packed_bpe", default=None)
 
 
-def _supported_state(tokenizer: PreTrainedTokenizerFast, *, for_fork: bool) -> dict | None:
+def _supported_state(tokenizer: PreTrainedTokenizerFast, *, for_fork: bool) -> tuple[dict, bool] | None:
     if type(tokenizer) is not PreTrainedTokenizerFast:
         return None
     state = json.loads(tokenizer.backend_tokenizer.to_str())
     model = state["model"]
-    split = {"type": "Split", "pattern": {"Regex": _PATTERN}, "behavior": "Isolated", "invert": False}
+    pre_tokenizer = state["pre_tokenizer"]
+    for pattern in (_TEKKEN_PATTERN, _O200K_PATTERN):
+        split = {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False}
+        if pre_tokenizer == {"type": "Sequence", "pretokenizers": [split, _BYTE_LEVEL]}:
+            break
+    else:
+        return None
+    o200k = pattern == _O200K_PATTERN
     post_processor = state["post_processor"]
+    # With add_special_tokens=False a single-input template must forward A exactly once.
+    if (
+        post_processor is not None
+        and post_processor["type"] != "ByteLevel"
+        and not (
+            o200k
+            and post_processor["type"] == "TemplateProcessing"
+            and [piece for piece in post_processor["single"] if "SpecialToken" not in piece]
+            == [{"Sequence": {"id": "A", "type_id": 0}}]
+        )
+    ):
+        return None
     # Serialization can lose stale special-token membership on a token retagged as ordinary.
     require_special = for_fork and tokenizer.split_special_tokens
     if (
         state["version"] != "1.0"
         or state["normalizer"] is not None
-        or state["pre_tokenizer"] != {"type": "Sequence", "pretokenizers": [split, _BYTE_LEVEL]}
-        or (post_processor is not None and post_processor["type"] != "ByteLevel")
         or {k: v for k, v in model.items() if k not in ("vocab", "merges")} != _MODEL_OPTIONS
         or any(
             not item["content"]
@@ -72,13 +91,14 @@ def _supported_state(tokenizer: PreTrainedTokenizerFast, *, for_fork: bool) -> d
         )
     ):
         return None
-    return state
+    return state, o200k
 
 
-def _unicode_table() -> bytes:
+def _unicode_table(o200k: bool = False) -> bytes:
     """Get the property memberships from the same regex engine that runs the live HF split."""
     classes = bytearray(0x110000)
     splitters = [Split(Regex(pattern), "removed", invert=True) for pattern in _PROPERTIES]
+    folds = Split(Regex(r"(?i:[strevmld]|re|ve|ll)"), "removed", invert=True) if o200k else None
     for low, high in ((0, 0xD800), (0xE000, len(classes))):
         for start in range(low, high, 16384):
             text = "".join(map(chr, range(start, min(start + 16384, high))))
@@ -89,6 +109,11 @@ def _unicode_table() -> bytes:
                 for matched, _, _ in split.get_splits(offset_type="byte"):
                     for char in matched:
                         classes[ord(char)] |= 1 << bit
+            if folds is not None:
+                split = PreTokenizedString(text)
+                folds.pre_tokenize(split)
+                if any(not match.isascii() and match != "ſ" for match, _, _ in split.get_splits(offset_type="byte")):
+                    raise ValueError("Native o200k BPE requires the standard contraction case folds")
     classes[ord("\r")] |= 32
     classes[ord("\n")] |= 32
     classes[ord(" ")] |= 64
@@ -134,7 +159,7 @@ def _added_token_tables(state: dict) -> tuple[bytes, bytes]:
     return offsets.tobytes(), b"".join(literals)
 
 
-def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
+def _build_encoder(compiler: str, state: dict, scratch_dir: str, o200k: bool) -> _Encode:
     name = "_halo_packed_bpe"
     with tempfile.TemporaryDirectory(prefix="halo-packed-bpe-", dir=scratch_dir) as directory:
         library = Path(directory) / f"{name}.so"
@@ -161,7 +186,7 @@ def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
             raise ImportError(f"Cannot load {name}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), *_added_token_tables(state))
+    data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(o200k), *_added_token_tables(state), o200k)
     return functools.partial(module.encode, data)
 
 
@@ -179,14 +204,17 @@ def prepare_packed_bpe(
         try:
             if num_proc > 1 and multiprocess.get_start_method() != "fork":
                 logger.debug("Native packed-text BPE requires fork workers; using Hugging Face tokenization")
-            elif (state := _supported_state(tokenizer, for_fork=num_proc > 1)) is not None:
+            elif (profile := _supported_state(tokenizer, for_fork=num_proc > 1)) is not None:
+                state, o200k = profile
                 compiler = shutil.which("gcc")
                 if compiler is None:
                     raise FileNotFoundError("gcc not found")
-                candidate = _build_encoder(compiler, state, scratch_dir)
+                candidate = _build_encoder(compiler, state, scratch_dir, o200k)
                 # A live caller's Rust tokenizer may be locked by another thread when the workers fork.
                 probe_tokenizer = copy.deepcopy(tokenizer) if num_proc > 1 else tokenizer
                 probe = list(_PROBE)
+                if o200k:
+                    probe.extend(_O200K_PROBE)
                 actual, declined = candidate(probe)
                 if declined or actual != _encode_hf(probe_tokenizer, probe):
                     raise ValueError("Native BPE disagrees with Hugging Face on the startup probe")

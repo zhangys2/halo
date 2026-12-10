@@ -15,6 +15,7 @@ typedef struct {
     uint32_t *words, *pairs;
     uint32_t bytes[256], added_starts[257];
     size_t word_mask, pair_mask;
+    int o200k;
 } Bpe;
 
 typedef struct {
@@ -110,9 +111,10 @@ static int index_added_tokens(Bpe *bpe, uint32_t count, size_t size) {
 static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
     Py_ssize_t offset_size, vocab_size, merge_size, class_size, added_offset_size, added_size;
-    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#", &offsets, &offset_size, &vocab, &vocab_size,
+    int o200k;
+    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#p", &offsets, &offset_size, &vocab, &vocab_size,
                          &merges, &merge_size, &classes, &class_size, &added_offsets, &added_offset_size,
-                         &added_tokens, &added_size))
+                         &added_tokens, &added_size, &o200k))
         return NULL;
     if (offset_size < 4 || offset_size % 4 || merge_size % 12 || class_size != 0x110000 ||
         added_offset_size < 4 || added_offset_size % 4 || added_offset_size / 4 >= UINT32_MAX ||
@@ -131,6 +133,7 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     bpe->classes = classes;
     bpe->added_offsets = added_offsets;
     bpe->added_tokens = added_tokens;
+    bpe->o200k = o200k;
     if (index_added_tokens(bpe, (uint32_t)(added_offset_size / 4 - 1), (size_t)added_size) < 0) {
         PyErr_SetString(PyExc_ValueError, "Invalid byte-level BPE added-token table");
         goto fail;
@@ -308,6 +311,28 @@ static const unsigned char *word_end(const Bpe *bpe, const unsigned char *start,
     return need_lower && end == upper_end ? last_overlap : end;
 }
 
+static const unsigned char *contraction_end(const unsigned char *end, const unsigned char *limit) {
+    if (limit - end < 2 || *end != '\'')
+        return end;
+    const unsigned char *suffix = end + 1;
+    switch (*suffix | 0x20) {
+        case 's': case 't': case 'm': case 'd':
+            return suffix + 1;
+        case 'r': case 'v':
+            if (limit - suffix >= 2 && (suffix[1] | 0x20) == 'e')
+                return suffix + 2;
+            break;
+        case 'l':
+            if (limit - suffix >= 2 && (suffix[1] | 0x20) == 'l')
+                return suffix + 2;
+            break;
+    }
+    // Long s (U+017F) is the non-ASCII equivalent of a contraction letter.
+    if (limit - suffix >= 2 && suffix[0] == 0xC5 && suffix[1] == 0xBF)
+        return suffix + 2;
+    return end;
+}
+
 static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start, const unsigned char *limit) {
     Character first, c;
     if (read_character(bpe, start, limit, &first))
@@ -320,16 +345,25 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
             if (!end)
                 return NULL;
             if (end > first.end)
-                return end;
+                return bpe->o200k ? contraction_end(end, limit) : end;
         }
         const unsigned char *end = word_end(bpe, start, limit, need_lower);
         if (!end)
             return NULL;
         if (end > start)
-            return end;
+            return bpe->o200k ? contraction_end(end, limit) : end;
     }
-    if (first.flags & NUMBER)
-        return first.end;
+    if (first.flags & NUMBER) {
+        const unsigned char *end = first.end;
+        for (int count = 1; bpe->o200k && count < 3 && end < limit; count++) {
+            if (read_character(bpe, end, limit, &c))
+                return NULL;
+            if (!(c.flags & NUMBER))
+                break;
+            end = c.end;
+        }
+        return end;
+    }
     const unsigned char *punctuation = first.flags & ASCII_SPACE ? first.end : start;
     const unsigned char *end = punctuation;
     while (end < limit) {

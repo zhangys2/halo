@@ -3,6 +3,7 @@
 import copy
 import os
 import shutil
+import struct
 import subprocess
 import sysconfig
 import textwrap
@@ -19,6 +20,7 @@ from tokenizers.models import BPE
 from tokenizers.normalizers import NFKC
 from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
 from tokenizers.processors import ByteLevel as ByteLevelProcessor
+from tokenizers.processors import TemplateProcessing
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
@@ -113,6 +115,53 @@ _PATTERN = (
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
     r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+_O200K_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_SPLITTER_PROBE = textwrap.dedent(
+    """
+    #define PY_SSIZE_T_CLEAN
+    #include <Python.h>
+    #include "{source}"
+    #include <stdio.h>
+    #include <stdlib.h>
+
+    int main(int argc, char **argv) {{
+        if (argc != 2)
+            return 2;
+        FILE *classes_file = fopen(argv[1], "rb");
+        if (!classes_file)
+            return 3;
+        unsigned char *classes = malloc(0x110000);
+        if (!classes || fread(classes, 1, 0x110000, classes_file) != 0x110000)
+            return 4;
+        fclose(classes_file);
+        Bpe bpe = {{.classes = classes, .o200k = 1}};
+        uint32_t length;
+        while (fread(&length, sizeof(length), 1, stdin) == 1) {{
+            unsigned char *text = malloc(length ? length : 1);
+            if (!text || fread(text, 1, length, stdin) != length)
+                return 5;
+            const unsigned char *limit = text + length;
+            for (const unsigned char *start = text; start < limit;) {{
+                const unsigned char *end = split_end(&bpe, start, limit);
+                if (!end || end <= start)
+                    return 6;
+                printf("%td ", end - text);
+                start = end;
+            }}
+            putchar('\\n');
+            free(text);
+        }}
+        free(classes);
+        return ferror(stdin) ? 7 : 0;
+    }}
+    """
+)
 _DOCUMENTS = (
     None,
     "",
@@ -139,6 +188,135 @@ def byte_bpe():
         [AddedToken(token, normalized=False, special=True) for token in ("<eos>", "[TAG]", "☃TAG")]
     )
     return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+
+
+def _o200k_tokenizer(tokenizer, *, template=False):
+    tokenizer.backend_tokenizer.pre_tokenizer = Sequence(
+        [Split(Regex(_O200K_PATTERN), "isolated"), ByteLevel(False, use_regex=False)]
+    )
+    if template:
+        bos = "<|begin_of_text|>"
+        tokenizer.backend_tokenizer.add_special_tokens([AddedToken(bos, normalized=False, special=True)])
+        tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+            single=f"{bos} $A",
+            pair=f"{bos} $A $B",
+            special_tokens=[(bos, tokenizer.convert_tokens_to_ids(bos))],
+        )
+    return tokenizer
+
+
+def _build_c_probe(tmp_path, name, source_template):
+    if shutil.which("gcc") is None or shutil.which("python3-config") is None:
+        pytest.skip("the native probe needs gcc and python3-config")
+    source = Path(native_packed_bpe.__file__).with_suffix(".c")
+    probe = tmp_path / f"{name}.c"
+    probe.write_text(source_template.format(source=source))
+    link = subprocess.run(
+        ["python3-config", "--ldflags", "--embed"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    executable = tmp_path / name
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-I",
+            sysconfig.get_path("include"),
+            "-o",
+            str(executable),
+            str(probe),
+            *link,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return executable
+
+
+def _build_o200k_splitter_probe(tmp_path):
+    executable = _build_c_probe(tmp_path, "splitter_probe", _SPLITTER_PROBE)
+    classes = tmp_path / "classes.bin"
+    classes.write_bytes(native_packed_bpe._unicode_table(o200k=True))
+    return executable, classes
+
+
+def _read_o200k_split_ends(probe, texts):
+    executable, classes = probe
+    payload = b"".join(struct.pack("=I", len(data)) + data for data in (text.encode() for text in texts))
+    actual = subprocess.run([str(executable), str(classes)], input=payload, capture_output=True, check=True).stdout
+    return [[int(end) for end in line.split()] for line in actual.splitlines()]
+
+
+def test_o200k_native_split_ends_match_hf_regex(tmp_path):
+    texts = [
+        "ABCDef !\r\n//  ",
+        "e\u0301ǅéf Ⅻ一𐐀𐐨",
+        "a\u0301B \u0301A ǅ\u0301x",
+        "a's A'S b't B'T c're C'RE d've E'M e'll E'D",
+        "a'\u017f a'\u212a a'\u212a's",
+        "1234 १२३४ 𝟙𝟚𝟛𝟜 1²3４",
+        "  !!!\r\n//\t",
+        "a\u2003\u2003b",
+        "👩🏽‍💻!?/x",
+    ]
+    oracle = Split(Regex(_O200K_PATTERN), "isolated")
+    expected = []
+    for text in texts:
+        pieces = oracle.pre_tokenize_str(text)
+        assert "".join(piece for piece, _ in pieces) == text
+        expected.append([len(text[:end].encode()) for _, (_, end) in pieces])
+
+    assert _read_o200k_split_ends(_build_o200k_splitter_probe(tmp_path), texts) == expected
+
+
+def test_o200k_template_admission_omits_bos_without_special_tokens(byte_bpe, tmp_path):
+    tokenizer = _o200k_tokenizer(byte_bpe, template=True)
+    texts = ["ABCDef 'ſ 1234", "é १२३"]
+    expected = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        actual, declined = native(texts)
+        assert encode_packed_bpe(texts) == expected
+    assert declined == []
+    assert actual == expected
+    bos = tokenizer.convert_tokens_to_ids("<|begin_of_text|>")
+    assert bos not in expected[0]
+    assert tokenizer(texts, add_special_tokens=True, truncation=False)["input_ids"][0] == [bos, *expected[0]]
+
+
+def test_o200k_literal_delegates_to_hf(byte_bpe, tmp_path):
+    tokenizer = _o200k_tokenizer(byte_bpe)
+    tokenizer.backend_tokenizer.add_special_tokens([AddedToken("<|literal|>", normalized=False, special=True)])
+    texts = ["ordinary 're 1234", "left<|literal|>right"]
+    expected = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        actual, declined = native(texts)
+        assert declined == [1]
+        assert actual[0] == expected[0]
+        assert encode_packed_bpe(texts) == expected
+
+
+@pytest.mark.parametrize("unsupported", ["normalizer", "split", "duplicate-sequence"])
+def test_o200k_unsupported_serialized_settings_delegate_to_hf(byte_bpe, tmp_path, unsupported):
+    tokenizer = _o200k_tokenizer(byte_bpe)
+    if unsupported == "normalizer":
+        tokenizer.backend_tokenizer.normalizer = NFKC()
+    elif unsupported == "duplicate-sequence":
+        tokenizer.backend_tokenizer.post_processor = TemplateProcessing(single="$A $A", pair="$A $B")
+    else:
+        tokenizer.backend_tokenizer.pre_tokenizer = Sequence(
+            [Split(Regex(_O200K_PATTERN + "|x"), "isolated"), ByteLevel(False, use_regex=False)]
+        )
+    texts = ["ordinary 're 1234", "left e\u0301"]
+    expected = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is None
+        assert encode_packed_bpe(texts, tokenizer=tokenizer) == expected
 
 
 def test_native_unicode_classes_match_hf_across_all_code_points():
@@ -325,35 +503,7 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
 
 
 def test_packed_bpe_bounds_utf8_and_added_token_reads(tmp_path):
-    if shutil.which("gcc") is None or shutil.which("python3-config") is None:
-        pytest.skip("the decoder probe needs gcc and python3-config")
-    source = Path(native_packed_bpe.__file__).with_suffix(".c")
-    probe = tmp_path / "decoder_probe.c"
-    probe.write_text(_DECODER_PROBE.format(source=source))
-    link = subprocess.run(
-        ["python3-config", "--ldflags", "--embed"], capture_output=True, text=True, check=True
-    ).stdout.split()
-    executable = tmp_path / "decoder_probe"
-    subprocess.run(
-        [
-            "gcc",
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-unused-function",
-            "-I",
-            sysconfig.get_path("include"),
-            "-o",
-            str(executable),
-            str(probe),
-            *link,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run([str(executable)], check=True)
+    subprocess.run([str(_build_c_probe(tmp_path, "decoder_probe", _DECODER_PROBE))], check=True)
 
 
 def test_packed_bpe_lone_surrogate_declines_one_call_and_keeps_native(byte_bpe, tmp_path, monkeypatch):

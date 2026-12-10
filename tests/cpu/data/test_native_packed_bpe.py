@@ -2,6 +2,11 @@
 
 import copy
 import os
+import shutil
+import subprocess
+import sysconfig
+import textwrap
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -19,6 +24,63 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, uses_packed_bpe
 from halo.data.preprocessed.prepare_dataset_tool import bake
 from halo.data.preprocessed.tokenization import tokenize_dataset
+
+_DECODER_PROBE = textwrap.dedent(
+    """
+    #define PY_SSIZE_T_CLEAN
+    #include <Python.h>
+    #include "{source}"
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+
+    static unsigned char classes[0x110000];
+    static int failed;
+
+    static void check(const char *bytes, size_t length, int want_ok, unsigned char want_flags) {{
+        Bpe bpe;
+        Character c;
+        unsigned char *buffer = malloc(length ? length : 1);
+        memset(&bpe, 0, sizeof(bpe));
+        bpe.classes = classes;
+        memcpy(buffer, bytes, length);
+        int status = read_character(&bpe, buffer, buffer + length, &c);
+        if (want_ok ? (status || c.end != buffer + length || c.flags != want_flags) : !status) {{
+            fprintf(stderr, "decoder case failed: length %zu, wanted %s\\n", length, want_ok ? "accepted" : "declined");
+            failed = 1;
+        }}
+        free(buffer);
+    }}
+
+    int main(void) {{
+        classes['A'] = 0x01;
+        classes['a'] = 0x02;
+        classes[0xE9] = 0x04;
+        classes[0x1100] = 0x04;
+        classes[0x1F600] = 0x07;
+        check("A", 1, 1, 0x01);
+        check("a", 1, 1, 0x02);
+        check("\\xC3\\xA9", 2, 1, 0x04);
+        check("\\xE1\\x84\\x80", 3, 1, 0x04);
+        check("\\xF0\\x9F\\x98\\x80", 4, 1, 0x07);
+        check("\\xC3", 1, 0, 0);
+        check("\\xE1\\x84", 2, 0, 0);
+        check("\\xF0\\x9F\\x98", 3, 0, 0);
+        check("\\xC3\\x41", 2, 0, 0);
+        check("\\x80", 1, 0, 0);
+        check("\\xBF", 1, 0, 0);
+        check("\\xC0\\xAF", 2, 0, 0);
+        check("\\xC1\\xBF", 2, 0, 0);
+        check("\\xE0\\x80\\x80", 3, 0, 0);
+        check("\\xED\\xA0\\x80", 3, 0, 0);
+        check("\\xF0\\x80\\x80\\x80", 4, 0, 0);
+        check("\\xF4\\x90\\x80\\x80", 4, 0, 0);
+        check("\\xF5\\x80\\x80\\x80", 4, 0, 0);
+        check("\\xFF", 1, 0, 0);
+        return failed;
+    }}
+    """
+)
 
 _PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
@@ -165,6 +227,55 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
         for _ in range(2):
             assert encode_packed_bpe(byte_bpe, texts, use_native=True) == expected
     assert caplog.text.count("native buffer exhausted") == 1
+
+
+def test_packed_bpe_declines_malformed_utf8_without_reading_past_the_buffer(tmp_path):
+    if shutil.which("gcc") is None or shutil.which("python3-config") is None:
+        pytest.skip("the decoder probe needs gcc and python3-config")
+    source = Path(native_packed_bpe.__file__).with_suffix(".c")
+    probe = tmp_path / "decoder_probe.c"
+    probe.write_text(_DECODER_PROBE.format(source=source))
+    link = subprocess.run(
+        ["python3-config", "--ldflags", "--embed"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    executable = tmp_path / "decoder_probe"
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-I",
+            sysconfig.get_path("include"),
+            "-o",
+            str(executable),
+            str(probe),
+            *link,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run([str(executable)], check=True)
+
+
+def test_packed_bpe_lone_surrogate_declines_one_call_and_keeps_native(byte_bpe, tmp_path, monkeypatch):
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("a later batch went back to Hugging Face")
+
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        with pytest.raises(TypeError) as oracle:
+            byte_bpe(["hello", "\ud800"])
+        with pytest.raises(TypeError) as observed:
+            encode_packed_bpe(byte_bpe, ["hello", "\ud800"], use_native=True)
+        assert str(observed.value) == str(oracle.value)
+        assert uses_packed_bpe(byte_bpe)
+        monkeypatch.setattr(native_packed_bpe, "_encode_hf", unexpected)
+        expected = byte_bpe(["a later batch"], add_special_tokens=False)["input_ids"]
+        assert encode_packed_bpe(byte_bpe, ["a later batch"], use_native=True) == expected
 
 
 def test_packed_map_uses_the_requested_tokenizer_inside_another_bake(byte_bpe, tmp_path):

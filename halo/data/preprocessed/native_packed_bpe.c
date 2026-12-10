@@ -196,22 +196,69 @@ static int encode_piece(const Bpe *bpe, const unsigned char *text, size_t length
     return 0;
 }
 
-static Character read_character(const Bpe *bpe, const unsigned char *text) {
-    uint32_t point = *text++;
-    if (point >= 0x80) {
-        unsigned int extra = point < 0xe0 ? 1 : point < 0xf0 ? 2 : 3;
-        point &= 0x7f >> (extra + 1);
-        while (extra--)
-            point = (point << 6) | (*text++ & 0x3f);
+static inline __attribute__((always_inline)) int read_character(const Bpe *bpe, const unsigned char *text,
+                                                                 const unsigned char *limit, Character *out) {
+    // A Python str always decodes here, so no rejecting branch runs in practice. The bounds keep a malformed
+    // sequence from reading past ``limit`` or from indexing the class table outside its 0x110000 entries.
+    const unsigned char *cursor = text;
+    uint32_t point = *cursor++;
+    if (point < 0x80) {
+        out->end = cursor;
+        out->flags = bpe->classes[point];
+        return 0;
     }
-    return (Character){text, bpe->classes[point]};
+    if (point <= 0xDF) {
+        if (point < 0xC2 || cursor >= limit)
+            return 1;
+        unsigned char second = *cursor++;
+        if ((second & 0xC0) != 0x80)
+            return 1;
+        point = ((point & 0x1F) << 6) | (second & 0x3F);
+        if (point < 0x80)
+            return 1;
+        out->end = cursor;
+        out->flags = bpe->classes[point];
+        return 0;
+    }
+    if (point <= 0xEF) {
+        if ((size_t)(limit - cursor) < 2)
+            return 1;
+        unsigned char second = cursor[0], third = cursor[1];
+        if ((second & 0xC0) != 0x80 || (third & 0xC0) != 0x80)
+            return 1;
+        point = ((point & 0x0F) << 12) | ((second & 0x3F) << 6) | (third & 0x3F);
+        if (point < 0x800 || (point >= 0xD800 && point < 0xE000))
+            return 1;
+        out->end = cursor + 2;
+        out->flags = bpe->classes[point];
+        return 0;
+    }
+    uint32_t extra = 3, minimum = 0x10000;
+    if (point > 0xF4)
+        return 1;
+    point &= 0x07;
+    if ((size_t)(limit - cursor) < extra)
+        return 1;
+    while (extra--) {
+        unsigned char byte = *cursor++;
+        if ((byte & 0xC0) != 0x80)
+            return 1;
+        point = (point << 6) | (byte & 0x3F);
+    }
+    if (point < minimum || point >= 0x110000 || (point >= 0xD800 && point < 0xE000))
+        return 1;
+    out->end = cursor;
+    out->flags = bpe->classes[point];
+    return 0;
 }
 
 static const unsigned char *word_end(const Bpe *bpe, const unsigned char *start, const unsigned char *limit,
                                      int need_lower) {
     const unsigned char *end = start, *last_overlap = start;
+    Character c;
     while (end < limit) {
-        Character c = read_character(bpe, end);
+        if (read_character(bpe, end, limit, &c))
+            return NULL;
         if (!(c.flags & UPPER))
             break;
         end = c.end;
@@ -222,7 +269,8 @@ static const unsigned char *word_end(const Bpe *bpe, const unsigned char *start,
         return start;
     const unsigned char *upper_end = end;
     while (end < limit) {
-        Character c = read_character(bpe, end);
+        if (read_character(bpe, end, limit, &c))
+            return NULL;
         if (!(c.flags & LOWER))
             break;
         end = c.end;
@@ -231,16 +279,22 @@ static const unsigned char *word_end(const Bpe *bpe, const unsigned char *start,
 }
 
 static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start, const unsigned char *limit) {
-    Character first = read_character(bpe, start);
+    Character first, c;
+    if (read_character(bpe, start, limit, &first))
+        return NULL;
     int prefixed = !(first.flags & (LETTER | NUMBER | NEWLINE)) && first.end < limit;
     // The two word alternatives each try the optional prefix before backing out of it.
     for (int need_lower = 1; need_lower >= 0; need_lower--) {
         if (prefixed) {
             const unsigned char *end = word_end(bpe, first.end, limit, need_lower);
+            if (!end)
+                return NULL;
             if (end > first.end)
                 return end;
         }
         const unsigned char *end = word_end(bpe, start, limit, need_lower);
+        if (!end)
+            return NULL;
         if (end > start)
             return end;
     }
@@ -249,14 +303,16 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
     const unsigned char *punctuation = first.flags & ASCII_SPACE ? first.end : start;
     const unsigned char *end = punctuation;
     while (end < limit) {
-        Character c = read_character(bpe, end);
+        if (read_character(bpe, end, limit, &c))
+            return NULL;
         if (c.flags & (SPACE | LETTER | NUMBER))
             break;
         end = c.end;
     }
     if (end > punctuation) {
         while (end < limit) {
-            Character c = read_character(bpe, end);
+            if (read_character(bpe, end, limit, &c))
+                return NULL;
             if (!(c.flags & (NEWLINE | SLASH)))
                 break;
             end = c.end;
@@ -266,7 +322,8 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
     const unsigned char *newline_end = start, *last = start;
     end = start;
     while (end < limit) {
-        Character c = read_character(bpe, end);
+        if (read_character(bpe, end, limit, &c))
+            return NULL;
         if (!(c.flags & SPACE))
             break;
         last = end;
@@ -283,8 +340,12 @@ static const unsigned char *split_end(const Bpe *bpe, const unsigned char *start
 static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
     Py_ssize_t size;
     const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
-    if (!text)
-        return NULL;
+    if (!text) {
+        // A lone surrogate is not UTF-8. Hugging Face rejects it the same way the oracle does, so decline just this
+        // document and keep the encoder for later batches.
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
     // CPython adds a trailing NUL. The extra prefix check there can only decline a row.
     for (size_t i = 0; i < (size_t)size; i++)
         if (bpe->prefixes[(unsigned int)text[i] * 256 + text[i + 1]])
@@ -294,11 +355,18 @@ static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
         const unsigned char *limit = text + size;
         for (const unsigned char *start = text; start < limit;) {
             const unsigned char *end = split_end(bpe, start, limit);
-            int status = end > start ? encode_piece(bpe, start, (size_t)(end - start), output) : 1;
-            if (status) {
+            if (!end) {
                 Py_DECREF(output);
-                output = status > 0 ? Py_NewRef(Py_None) : NULL;
-                break;
+                Py_RETURN_NONE;
+            }
+            int status = encode_piece(bpe, start, (size_t)(end - start), output);
+            if (status < 0) {
+                Py_DECREF(output);
+                return NULL;
+            }
+            if (status > 0) {
+                Py_DECREF(output);
+                Py_RETURN_NONE;
             }
             start = end;
         }

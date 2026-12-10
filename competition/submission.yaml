@@ -176,7 +176,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - competition/artifacts/mistral-small-4-data-processing-cpu16-result.json
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:             # coding agents used
+  - {name: "omp", model: "GPT-6.2 Sol"}
+  - {name: "omp", model: "DeepSeek V4.1 Flash"}
+  - {name: "grok", model: "Grok 4.7"}
+  - {name: "vibe", model: "DeepSeek V4.1 Flash"}
+  - {name: "Claude Code", model: "Claude Sonnet 5.5"}
 notes: >-
   CPU-only measurement. result.json records gpu_name null. run.hardware is empty because the organizers'
   2026-12-08 FAQ says to leave it empty for a CPU-only row. run.gpus stays 1, as the README says for a

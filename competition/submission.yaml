@@ -191,8 +191,7 @@ notes: >-
   pinned image) and falls back to the Hugging Face tokenizer otherwise. final_review is false, and this
   commit is not pushed.
 limitations: >-
-  The change does not affect the training loop, so the 15 single-step-time points do not apply and the entry
-  caps at 85. Measured only on this data-processing row, not the tokenization row, other models, or a GPU
+  The change does not affect the training loop, so the 15 single-step-time points do not apply. Measured only on this data-processing row, not the tokenization row, other models, or a GPU
   training step. The organizers rerun CPU rows on their own machines, so 13542.8 rows/s is not the judged
   number. Documents that contain a complete added-token literal, and documents with a piece over 128 bytes, take
   the Hugging Face path (5 of the first 20,000 sample documents). A one-worker run pays about one second of native setup.

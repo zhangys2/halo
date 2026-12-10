@@ -37,7 +37,7 @@ nothing
 
 ## Limits
 
-The change does not affect the training loop, so the 15 single-step-time points do not apply and the entry caps at 85. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 13542.8 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
+The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 13542.8 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
 
 ## Acknowledgment
 

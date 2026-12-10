@@ -30,11 +30,11 @@ typedef struct {
 } Symbol;
 
 typedef struct {
-    uint32_t id, rank, prev, next;
+    uint32_t id, prev, next;
 } MergeNode;
 
 typedef struct {
-    MergeNode *nodes;
+    uint64_t *tree;
     size_t capacity;
 } MergeScratch;
 
@@ -261,33 +261,25 @@ static int encode_piece(const Bpe *bpe, const unsigned char *text, size_t length
     return 0;
 }
 
-static void sift_merge_down(uint64_t *heap, size_t count, size_t pos, uint64_t key) {
-    for (size_t child = 4 * pos + 1; child < count; child = 4 * pos + 1) {
-        size_t best = child;
-        for (size_t i = child + 1; i < count && i < child + 4; i++)
-            if (heap[i] < heap[best])
-                best = i;
-        if (heap[best] >= key)
-            break;
-        heap[pos] = heap[best];
-        pos = best;
-    }
-    heap[pos] = key;
+static inline uint64_t min_key(uint64_t a, uint64_t b) {
+    return a < b ? a : b;
 }
 
-static void push_merge(const Bpe *bpe, MergeNode *nodes, uint32_t left, uint64_t *heap, size_t *count) {
-    uint32_t right = nodes[left].next;
-    uint32_t rank = right == UINT32_MAX ? 0 : bpe->pairs[pair_slot(bpe, nodes[left].id, nodes[right].id)];
-    nodes[left].rank = rank;
-    if (!rank)
-        return;
-    uint64_t key = ((uint64_t)rank << 32) | left;
-    size_t pos = (*count)++;
-    while (pos && heap[(pos - 1) / 4] > key) {
-        heap[pos] = heap[(pos - 1) / 4];
-        pos = (pos - 1) / 4;
+static inline uint64_t merge_key(const Bpe *bpe, const MergeNode *nodes, uint32_t left, uint32_t right) {
+    if (right == UINT32_MAX)
+        return UINT64_MAX;
+    uint32_t rank = bpe->pairs[pair_slot(bpe, nodes[left].id, nodes[right].id)];
+    return rank ? ((uint64_t)rank << 32) | left : UINT64_MAX;
+}
+
+static void set_merge_key(uint64_t *tree, size_t pos, uint64_t key) {
+    while (tree[pos] != key) {
+        tree[pos] = key;
+        if (pos == 1)
+            break;
+        key = min_key(key, tree[pos ^ 1]);
+        pos /= 2;
     }
-    heap[pos] = key;
 }
 
 static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text, size_t length,
@@ -297,15 +289,14 @@ static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text,
     if (length >= UINT32_MAX || length > SIZE_MAX / (sizeof(MergeNode) + 2 * sizeof(uint64_t)))
         Py_RETURN_NONE;
     if (length > scratch->capacity) {
-        // At most one seed per symbol and two new candidates per merge, with one pop per merge.
-        MergeNode *nodes = PyMem_Realloc(scratch->nodes, length * (sizeof(*nodes) + 2 * sizeof(uint64_t)));
-        if (!nodes)
+        uint64_t *tree = PyMem_Realloc(scratch->tree, length * (sizeof(MergeNode) + 2 * sizeof(*tree)));
+        if (!tree)
             return PyErr_NoMemory();
-        scratch->nodes = nodes;
+        scratch->tree = tree;
         scratch->capacity = length;
     }
-    MergeNode *nodes = scratch->nodes;
-    uint64_t *heap = (uint64_t *)(nodes + scratch->capacity);
+    uint64_t *tree = scratch->tree;
+    MergeNode *nodes = (MergeNode *)(tree + 2 * scratch->capacity);
     uint32_t count = 0;
     const unsigned char *limit = text + length;
     // Python's UTF-8 export is valid. ASCII space is replaced by ▁ before symbol lookup.
@@ -329,39 +320,32 @@ static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text,
         }
     }
 
-    size_t queued = 0;
+    // One leaf per original position; its rank and position order the live candidates.
+    size_t leaf = count;
     for (uint32_t i = 0; i + 1 < count; i++) {
-        uint32_t rank = bpe->pairs[pair_slot(bpe, nodes[i].id, nodes[i + 1].id)];
-        nodes[i].rank = rank;
         nodes[i].prev = i - 1;
         nodes[i].next = i + 1;
-        if (rank)
-            heap[queued++] = ((uint64_t)rank << 32) | i;
+        tree[leaf + i] = merge_key(bpe, nodes, i, i + 1);
     }
-    nodes[count - 1].rank = 0;
     nodes[count - 1].prev = count - 2;
     nodes[count - 1].next = UINT32_MAX;
-    for (size_t i = (queued + 2) / 4; i > 0; i--)
-        sift_merge_down(heap, queued, i - 1, heap[i - 1]);
+    tree[2 * leaf - 1] = UINT64_MAX;
+    for (size_t i = leaf - 1; i > 0; i--)
+        tree[i] = min_key(tree[2 * i], tree[2 * i + 1]);
 
-    while (queued) {
-        uint64_t best = heap[0];
-        uint64_t last = heap[--queued];
-        if (queued)
-            sift_merge_down(heap, queued, 0, last);
+    while (tree[1] != UINT64_MAX) {
+        uint64_t best = tree[1];
         uint32_t left = (uint32_t)best, rank = (uint32_t)(best >> 32);
-        // A surviving pair only grows, so a stale candidate cannot still name its result.
-        if (nodes[left].rank != rank)
-            continue;
         uint32_t right = nodes[left].next, after = nodes[right].next;
         nodes[left].id = read_u32(bpe->merges, (size_t)(rank - 1) * 3 + 2);
         nodes[left].next = after;
-        nodes[right].rank = 0;
         if (after != UINT32_MAX)
             nodes[after].prev = left;
-        if (nodes[left].prev != UINT32_MAX)
-            push_merge(bpe, nodes, nodes[left].prev, heap, &queued);
-        push_merge(bpe, nodes, left, heap, &queued);
+        uint32_t prev = nodes[left].prev;
+        set_merge_key(tree, leaf + right, UINT64_MAX);
+        if (prev != UINT32_MAX)
+            set_merge_key(tree, leaf + prev, merge_key(bpe, nodes, prev, left));
+        set_merge_key(tree, leaf + left, merge_key(bpe, nodes, left, after));
         count--;
     }
 
@@ -651,11 +635,11 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
             goto fail;
         PyList_SET_ITEM(output, i, ids);
     }
-    PyMem_Free(scratch.nodes);
+    PyMem_Free(scratch.tree);
     return Py_BuildValue("NN", output, declined);
 
 fail:
-    PyMem_Free(scratch.nodes);
+    PyMem_Free(scratch.tree);
     Py_DECREF(output);
     Py_DECREF(declined);
     return NULL;

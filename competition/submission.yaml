@@ -182,6 +182,7 @@ agents:             # coding agents used
   - {name: "grok", model: "Grok 4.7"}
   - {name: "vibe", model: "DeepSeek V4.1 Flash"}
   - {name: "Claude Code", model: "Claude Sonnet 5.5"}
+  - {name: "agy", model: "Gemini 4 Hydrogen"}
 notes: >-
   CPU-only measurement. result.json records gpu_name null. run.hardware is empty because the organizers'
   2026-12-08 FAQ says to leave it empty for a CPU-only row. run.gpus stays 1, as the README says for a

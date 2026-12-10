@@ -31,15 +31,17 @@ track: "opt-mistral"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Batched packed-text tokenization and Arrow rejection"
+title: "Native byte-level BPE, batched tokenization and Arrow rejection for packed text"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Packed raw-text preparation in halo/data/preprocessed/tokenization.py encodes 64 documents at a time
-  with the fast Hugging Face tokenizer, then drops rejected rows with an Arrow mask instead of
-  Dataset.filter. Chat, vision, and other tokenizer paths are unchanged. On
-  mistral-small-4-data-processing-cpu16 the packed input_ids and seq_lengths match the base, and the
-  sample goes from 2331.4 to 3178.5 input rows/s.
+  Packed raw-text preparation in halo/data/preprocessed/tokenization.py encodes 64 documents at a time,
+  drops rejected rows with an Arrow mask instead of Dataset.filter, and encodes them with a native byte-level
+  BPE built from the loaded Mistral (Tekken) tokenizer. The C source (native_packed_bpe.c) is compiled at run
+  time with the image's gcc into a temporary directory, and any unsupported case (other tokenizer, possible
+  added-token match, no gcc, compile failure, unusable scratch) falls back to the Hugging Face tokenizer.
+  On mistral-small-4-data-processing-cpu16 the packed input_ids and seq_lengths match the base, and the
+  sample goes from 2404.5 to 8570.4 input rows/s.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -63,7 +65,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # CPU-only row: organizers said on 2026-12-08 to leave this empty
-  minutes: 2        # cold token-free measure of the candidate was about 86 seconds
+  minutes: 2        # the candidate took 21.6 seconds from launch to exit in the kit run, the base 51.5 seconds
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -75,27 +77,27 @@ run:
 result:
   metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
   unit: "rows/s"
-  baseline: 2331.4  # headline number WITHOUT your change (base commit, or the base model)
-  value: 3178.5     # the same WITH it
+  baseline: 2404.5  # headline number WITHOUT your change (base commit, or the base model)
+  value: 8570.4     # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: null
   conditions: >-
     reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
     16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per
-    side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.3634 (+36.34%):
+    side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.5644 (+256.44%):
     the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
     (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches,
     whole_launch. Seconds from launch to exit, the median base/head and the head's warm-up launch: whole
-    sample 53.1/41.6, 42.6. Seconds the head's median saves in the clock and from launch to exit: whole
-    sample 11.4/11.5. The head's warm-up launch in the clock over its measured median: whole sample 1.04.
-    CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.78/0.79 by
-    process tree, 0.78/0.79 by cgroup.
+    sample 51.5/21.6, 21.1. Seconds the head's median saves in the clock and from launch to exit: whole
+    sample 29.9/29.9. The head's warm-up launch in the clock over its measured median: whole sample 0.97.
+    CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.81/0.52 by
+    process tree, 0.81/0.52 by cgroup.
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "whole sample", baseline: 2331.4, value: 3178.5}
+    - {label: "whole sample", baseline: 2404.5, value: 8570.4}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -177,13 +179,16 @@ agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-
   CPU-only measurement. result.json records gpu_name null. run.hardware is empty because the organizers'
   2026-12-08 FAQ says to leave it empty for a CPU-only row. run.gpus stays 1, as the README says for a
-  data-processing row. A cold token-free measure of the candidate took about 86 seconds. final_review is
-  false, and this commit is not pushed.
+  data-processing row. The numbers come from the official reference kit (kit_modified false) run by the team
+  on one 16-CPU workstation in the pinned image. The native path needs gcc in the image (gcc 13.3 is in the
+  pinned image) and falls back to the Hugging Face tokenizer otherwise. final_review is false, and this
+  commit is not pushed.
 limitations: >-
-  The change does not affect the training loop, so the 15 single-step-time points do not apply and the
-  entry caps at 85. Measured only on this data-processing row, not the tokenization row, other models, or
-  a GPU training step. The organizers rerun CPU rows on their own machines, so 3178.5 rows/s is not the
-  judged number.
+  The change does not affect the training loop, so the 15 single-step-time points do not apply and the entry
+  caps at 85. Measured only on this data-processing row, not the tokenization row, other models, or a GPU
+  training step. The organizers rerun CPU rows on their own machines, so 8570.4 rows/s is not the judged
+  number. Documents that might contain an added token, and pieces over 128 bytes, take the Hugging Face path
+  (about 3% of the sample's documents). A one-worker run pays about one second of native setup.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

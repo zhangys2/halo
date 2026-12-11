@@ -6,34 +6,36 @@ title: "Teaching Gemma 4 to write verifiable derivatives pricers"
 description: >-
   Completion-only LoRA SFT in Halo on verified numerical programs for raw SVI
   calibration and American options with discrete cash dividends. Starting from
-  bare Gemma 4, train on 1,914 frozen examples plus 480 verified Task B
-  alternatives on prompts absent from the original mix. Evaluate a single
+  bare Gemma 4, train on the 2,394-row v3 corpus unchanged plus 1,497 new rows
+  that passed the hardened verifier: 1,114 from a DeepSeek V4.1 Flash teacher
+  and 383 sampled from SFT v3 on newer Task B prompts. Evaluate a single
   generated program against trusted numerical references under Landlock.
 base_commit: db5cca3f2f529557a50dc9c76d116469dfbbdb32
 run:
-  command: "python quant/cloud/eval_release.py --model zhangys1/halo-gemma-4-26b-quant-sft-v3 --seed 42"
+  command: "python quant/cloud/eval_release.py --model zhangys1/halo-gemma-4-26b-quant-sft-v5 --seed 42"
   config: quant/configs/sft-gemma4-26b-lora.yaml
   gpus: 1
   hardware: H200
-  minutes: 18  # Measured 2026-12-10 on one Modal H200, model download included: frozen eval file, scorer sandbox in baseline mode (Modal has no Landlock).
+  minutes: 18  # Measured 2026-12-10 for v3 on one Modal H200, model download included: frozen eval file, scorer sandbox in baseline mode (Modal has no Landlock). Re-measured for v5 in the release run.
 result:
   metric: overall_pass_rate
   unit: fraction
   baseline: 0.125
-  value: 0.7166666666666667
+  value: 0.8583333333333333
   repeats: 3
   seed: 42
   conditions: >-
     Three-seed arithmetic mean over 200 frozen cases per seed, seeds 42/43/44.
     One H200, pinned Halo image, transformers batch 32, cap 1536,
     temperature 0.6, top-p 0.95, unchanged no-thinking template, local Landlock
-    scoring. Bare Gemma baseline generated in a pinned HF H200 job; selected
-    checkpoint generated in a pinned Modal H200 job. The separate v2-v3
-    promotion comparison used a shared Modal job.
+    scoring. Bare Gemma baseline generated in a pinned HF H200 job; the v3 and
+    v5 checkpoints were generated in one shared Modal H200 job so the pair is
+    matched. v5 was selected on a separate 200-case dev set by a promotion rule
+    fixed before training, and run on this held-out set only after that decision.
   points:
-    - {label: "seed 42, pass rate", baseline: 0.125, value: 0.715}
-    - {label: "seed 43, pass rate", baseline: 0.125, value: 0.715}
-    - {label: "seed 44, pass rate", baseline: 0.125, value: 0.72}
+    - {label: "seed 42, pass rate", baseline: 0.125, value: 0.85}
+    - {label: "seed 43, pass rate", baseline: 0.125, value: 0.87}
+    - {label: "seed 44, pass rate", baseline: 0.125, value: 0.855}
 optimization:
   category: ""
   dataset: ""
@@ -41,30 +43,32 @@ optimization:
   dataset_reason: ""
   post: ""
 finetune:
-  checkpoint: zhangys1/halo-gemma-4-26b-quant-sft-v3
+  checkpoint: zhangys1/halo-gemma-4-26b-quant-sft-v5
   recipe: quant/configs/sft-gemma4-26b-lora.yaml
   command: >-
     bash quant/cloud/train_in_job.sh scripts/training/sft.py
-    quant/configs/sft-gemma4-26b-lora.yaml data/sft-v3-mix480/train.jsonl
+    quant/configs/sft-gemma4-26b-lora.yaml data/sft-v5-mix/train.jsonl
     --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52
-    --output_dir=outputs/sft-v3-mix480-run2
+    --output_dir=outputs/sft-v5-run1
     --num_train_epochs=3 --eval_steps=25 --save_steps=52 --save_total_limit=1
-  dataset: https://huggingface.co/datasets/zhangys1/halo-quant-sft-v3-data
-  dataset_code: quant/cloud/build_release_mix.py
+  dataset: https://huggingface.co/datasets/zhangys1/halo-quant-sft-v5-data
+  dataset_code: quant/cloud/build_release_mix_v5.py
   generated_with:
     - "Mistral Batch: deepseek-v4-1-flash-1017:high"
-    - "Mistral API: deepseek-v4-1-flash-1017:high"
-    - "Hugging Face Jobs: google/gemma-4-26B-A4B-it + SFT v2 checkpoint-171"
+    - "google/gemma-4-26B-A4B-it + SFT v3 checkpoint-216 (Modal H200 sampling)"
+    - "google/gemma-4-26B-A4B-it + SFT v3 checkpoint-216 (parent model and 2,394-row corpus)"
   eval_command: "python quant/cloud/eval_release.py --model <model> --seed <seed>"
   eval_data: "None committed. eval_command regenerates the 200 held-out items from the public seeds in quant/schema.py (task_a 20000-20059, task_b 10000-10139) and checks that their parameters have sha256 98f21d8463ebc98de14801402a0615a55884a8654b8377b1eea987b9c4252931 before any model runs. Reference solutions are computed at run time; see competition/SUBMISSION.md."
   post: ""
 partner:
   used: >-
-    Modal H200 trained SFT v3 for 216 steps in 1,555 seconds of trainer time
-    and generated 1,320 paired final outputs under matched settings. A Modal
-    CPU worker streaming-merged the selected checkpoint to a private Volume;
-    a fresh H200 worker verified the staged files and ran the non-final smoke.
-    All numerical scoring ran locally under Landlock.
+    Modal H200 trained SFT v5 for 348 steps over 3,891 rows in a 46-minute job,
+    base-model load included, then generated six paired dev-set runs and six
+    paired held-out runs under matched settings. Modal H200 workers also sampled
+    1,200 Task B completions from v3 for the new data. A Modal CPU worker
+    streaming-merged the selected checkpoint to a private Volume; a fresh H200
+    worker rehashed the staged files and ran the non-final smoke. All numerical
+    scoring ran locally under Landlock.
   url: ""
   video: ""
 final_review: false
@@ -72,6 +76,8 @@ trajectories: []
 builds_on:
   - https://huggingface.co/google/gemma-4-26B-A4B-it
   - https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+  - https://huggingface.co/zhangys1/halo-gemma-4-26b-quant-sft-v3
+  - https://huggingface.co/datasets/zhangys1/halo-quant-sft-v3-data
   - https://github.com/whitecircle/halo
 writeup: ""
 artifacts:
@@ -83,22 +89,30 @@ agents:
     model: "Gemini 4 Hydrogen"
   - name: "Claude Code"
     model: "Claude Sonnet 5.5"
+  - name: "vibe"
+    model: "DeepSeek V4.1 Flash"
 notes: >-
-  The released model scored 42/60 on the development set but 14/15 on Task A,
-  below our preset 15/15 floor; two weight blends and three later retrains did
-  not reach it either. The floor was waived before any final set was opened,
-  and this model was the only challenger run on them. Bare Gemma hit the
-  1536-token cap on 133 to 139 of 200 outputs per seed. Bare Gemma passed 25 of 200 on each of seeds
-  42, 43 and 44. The selected checkpoint passed 143, 143 and 144 of 200.
-  Matched promotion medians against SFT v2: overall 143 vs 100 of 200,
-  Task B 88 vs 44 of 140, Task A 55 vs 56 of 60.
-  OOD at seed 42: overall 39 vs 21 of 60, B 28 vs 8 of 45, A 11 vs 13 of 15.
-  None of these promotion metrics is the official bare-Gemma headline.
+  The dev set was 200 fresh cases (60 Task A, 140 Task B) frozen before any data
+  work, and the promotion rule was fixed in advance: v5 had to win on all three
+  seeds, gain at least 8 of 200 on the mean, and lose no more than 3 of 60 on
+  Task A. On dev, v3 passed 135/153/149 and v5 passed 165/173/164, with Task A
+  rising from a mean of 55.0 to 57.3 of 60. v5 was trained once, after that rule
+  was written, and there was no tuning against the dev set.
+  The held-out 200 had already been used to report v3's 143/143/144; v5 was run
+  on it only after the dev decision, so it is no longer untouched for this line
+  of models. Held-out: v5 170/174/171 against v3's 143/143/144 and bare Gemma's
+  25/25/25.
+  The 1,497 added rows came from a teacher and from v3's own samples mixed
+  together, so how much of the gain each source contributed is untested.
+  Out-of-distribution numbers were measured for v3 (39/60 overall at seed 42,
+  Task B 28/45, Task A 11/15) and are not measured for v5.
+  Bare Gemma hit the 1536-token cap on 133 to 139 of 200 outputs per seed.
   result.seed 42 is the training seed (seed: 42 in quant/configs/sft-gemma4-26b-lora.yaml); the eval seeds are 42, 43 and 44.
 limitations: >-
   Synthetic numerical-program benchmarks only; not independently validated
-  for production pricing. Relative to SFT v2, the Task B gains come with
-  lower Task A medians on matched data and fewer Task A passes on OOD.
-  Evaluation requires Landlock and a tightly pinned generation runtime.
+  for production pricing. Relative to v3, gains are concentrated in Task B
+  (mean 90.7 to 110.0 of 140), with Task A moving up slightly on both the dev
+  and held-out sets. Evaluation requires Landlock and a tightly pinned
+  generation runtime.
 extra:
   model: "google/gemma-4-26B-A4B-it"

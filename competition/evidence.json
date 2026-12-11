@@ -1,5 +1,5 @@
 {
-  "scope": "Results reconciled from pinned generation and local Landlock outputs. No final-set retuning.",
+  "scope": "Results reconciled from pinned Modal generation and local Landlock scoring. No final-set result was used to select the checkpoint: the switch from SFT v3 to SFT v5 was decided on dev200 by a rule fixed before training, and the held-out 200 was run only afterwards. SFT v5 comes from a single training run.",
   "base_revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
   "image": "public.ecr.aws/whitecircle/halo@sha256:aaeab65bf047504335f83964f88e41575e0d7d4b7e3562392b68f297701425c5",
   "decoding": {
@@ -10,16 +10,26 @@
     "top_p": 0.95,
     "verify_workers": 4
   },
-  "runtime": {
+  "generation": {
+    "hardware": "one Modal H200 per job",
+    "notes": "v3 and v5 were generated in the same job per split, so every paired number is matched."
+  },
+  "scoring_runtime": {
     "sandbox": "hardened",
     "python": "3.12",
-    "numpy": "2.4.6",
-    "scipy": "1.17.1"
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "notes": "Local Landlock scoring. In the pinned image (numpy 2.4.6, scipy 1.17.1) v3 scores 143/200 at seed 42 and 144/200 under these libraries; every paired table here uses the latter for both models."
   },
   "frozen_eval_sha256": "9ebaf0c740d737c875c69d5aca206cc72587996cb61a6cb064b719bf821935e7",
+  "dev200_sha256": "2ddc8fda9f5bb044b596e34dfa4785d786783d195734a98b7641caff69e8b60b",
   "ood_sha256": "796cc3a70da5af48131f787715f2993c0705043902cf96b8fe7f5191ac08fde5",
   "bare_gemma_hf_job": "6b140599dccc34da9452ee54",
-  "paired_modal_app": "ap-Jg93vBXZ6ovrrz7vefNsdz",
+  "paired_modal_apps": {
+    "dev200": "ap-PsuUyRy9pknCRzPxj0sPna",
+    "v5_training": "halo-sft-v5 / train/sft-v5-run1 (checkpoint-348)",
+    "heldout_eval": "ap-QJZiclWiCSse0xsgj3KeWK"
+  },
   "bare_gemma": [
     {
       "seed": 42,
@@ -45,124 +55,107 @@
   ],
   "official_mean": {
     "bare_gemma": 0.125,
-    "selected": 0.7166666666666667
+    "selected": 0.8583333333333333
   },
-  "matched_200": {
-    "split": "matched",
+  "dev200": {
+    "split": "dev",
     "n_per_seed": 200,
+    "tasks_per_seed": {
+      "task_a": 60,
+      "task_b": 140
+    },
+    "frozen_utc": "2026-12-11T02:26:00Z",
+    "promotion_rule": "Fixed before training: v5 must beat v3 on all three seeds, gain at least 8 of 200 on the mean, and lose no more than 3 of 60 on Task A. No tuning against this set.",
+    "decision": "SWITCH",
+    "delta_mean": 21.67,
     "metrics": {
-      "sft-v2-checkpoint-171": [
-        {
-          "passed": 93,
-          "task_a": 53,
-          "task_b": 40,
-          "cap": 4,
-          "restarts": 0,
-          "statuses": {
-            "ok": 165,
-            "no_code": 4,
-            "crash": 30,
-            "timeout": 1
-          },
-          "seed": 42
-        },
-        {
-          "passed": 102,
-          "task_a": 57,
-          "task_b": 45,
-          "cap": 3,
-          "restarts": 0,
-          "statuses": {
-            "ok": 168,
-            "no_code": 3,
-            "crash": 27,
-            "timeout": 2
-          },
-          "seed": 43
-        },
-        {
-          "passed": 100,
-          "task_a": 56,
-          "task_b": 44,
-          "cap": 1,
-          "restarts": 0,
-          "statuses": {
-            "ok": 171,
-            "crash": 27,
-            "domain": 1,
-            "no_code": 1
-          },
-          "seed": 44
-        }
-      ],
       "sft-v3-checkpoint-216": [
         {
-          "passed": 143,
-          "task_a": 55,
-          "task_b": 88,
+          "seed": 42,
+          "passed": 135,
+          "task_a": 54,
+          "task_b": 81,
+          "n": 200,
           "cap": 0,
           "restarts": 0,
           "statuses": {
-            "ok": 188,
             "crash": 10,
-            "domain": 1,
-            "no_code": 1
-          },
-          "seed": 42
+            "ok": 190
+          }
         },
         {
-          "passed": 143,
-          "task_a": 55,
-          "task_b": 88,
-          "cap": 2,
+          "seed": 43,
+          "passed": 153,
+          "task_a": 59,
+          "task_b": 94,
+          "n": 200,
+          "cap": 0,
           "restarts": 0,
           "statuses": {
-            "ok": 193,
-            "arbitrage": 1,
-            "no_code": 2,
-            "domain": 1,
-            "crash": 3
-          },
-          "seed": 43
+            "crash": 4,
+            "ok": 196
+          }
         },
         {
-          "passed": 144,
-          "task_a": 53,
-          "task_b": 91,
+          "seed": 44,
+          "passed": 149,
+          "task_a": 52,
+          "task_b": 97,
+          "n": 200,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "crash": 4,
+            "ok": 196
+          }
+        }
+      ],
+      "sft-v5-checkpoint-348": [
+        {
+          "seed": 42,
+          "passed": 165,
+          "task_a": 56,
+          "task_b": 109,
+          "n": 200,
           "cap": 3,
           "restarts": 0,
           "statuses": {
-            "ok": 188,
-            "no_code": 3,
-            "crash": 9
-          },
-          "seed": 44
+            "crash": 5,
+            "ok": 192,
+            "no_code": 3
+          }
+        },
+        {
+          "seed": 43,
+          "passed": 173,
+          "task_a": 57,
+          "task_b": 116,
+          "n": 200,
+          "cap": 1,
+          "restarts": 0,
+          "statuses": {
+            "crash": 2,
+            "domain": 1,
+            "ok": 196,
+            "no_code": 1
+          }
+        },
+        {
+          "seed": 44,
+          "passed": 164,
+          "task_a": 59,
+          "task_b": 105,
+          "n": 200,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "crash": 5,
+            "ok": 194,
+            "timeout": 1
+          }
         }
       ]
-    },
-    "paired": {
-      "42": {
-        "gained": 66,
-        "lost": 16
-      },
-      "43": {
-        "gained": 63,
-        "lost": 22
-      },
-      "44": {
-        "gained": 56,
-        "lost": 12
-      }
-    },
-    "passes": [
-      100,
-      143
-    ],
-    "task_b_passes": [
-      44,
-      88
-    ],
-    "pass": true
+    }
   },
   "ood_60": {
     "split": "ood",
@@ -215,8 +208,127 @@
       8,
       28
     ],
-    "pass": true
+    "pass": true,
+    "measured_for": "sft-v3-checkpoint-216",
+    "note": "Measured for SFT v3 only. Not run for SFT v5, so no v5 OOD claim is made."
   },
-  "release_manifest_sha256": "e253c97c6abf3bc3f1b20778d36aaba09991c8a3c1c9eb2989b8e54461a25788",
-  "model_bytes": 51644346959
+  "release": {
+    "adapter_sha256": "ab4b867b6ec00682d32e511e321b5be5e88925aef961a20df5f55bf9ca91af4a",
+    "mix_sha256": "ad0046d879404e1bca4378e2773a72baa4e55790b76d8567da3d7999c929f6a5",
+    "training_steps": 348,
+    "release_manifest_sha256": "d0deda30734f3376c765ac0f00631e31cb50ae2016669deeb51db4c413441bca",
+    "model_bytes": 51644346959,
+    "staged_path": "halo-s4:/release/sft-v5-checkpoint-348"
+  },
+  "means": {
+    "dev200": {
+      "v3": 145.6667,
+      "v5": 167.3333
+    },
+    "heldout_eval": {
+      "v3": 143.6667,
+      "v5": 171.6667
+    }
+  },
+  "heldout_eval": {
+    "split": "heldout",
+    "n_per_seed": 200,
+    "tasks_per_seed": {
+      "task_a": 60,
+      "task_b": 140
+    },
+    "note": "This set had already been used to report SFT v3 (143/143/144). v5 was run on it only after the dev200 decision, so it is not an untouched set for this line of models.",
+    "delta_mean": 28.0,
+    "metrics": {
+      "sft-v3-checkpoint-216": [
+        {
+          "seed": 42,
+          "passed": 144,
+          "task_a": 56,
+          "task_b": 88,
+          "n": 200,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "crash": 10,
+            "no_code": 1,
+            "ok": 189
+          }
+        },
+        {
+          "seed": 43,
+          "passed": 143,
+          "task_a": 55,
+          "task_b": 88,
+          "n": 200,
+          "cap": 2,
+          "restarts": 0,
+          "statuses": {
+            "crash": 3,
+            "domain": 1,
+            "no_code": 2,
+            "ok": 194
+          }
+        },
+        {
+          "seed": 44,
+          "passed": 144,
+          "task_a": 53,
+          "task_b": 91,
+          "n": 200,
+          "cap": 3,
+          "restarts": 0,
+          "statuses": {
+            "crash": 9,
+            "no_code": 3,
+            "ok": 188
+          }
+        }
+      ],
+      "sft-v5-checkpoint-348": [
+        {
+          "seed": 42,
+          "passed": 170,
+          "task_a": 58,
+          "task_b": 112,
+          "n": 200,
+          "cap": 1,
+          "restarts": 0,
+          "statuses": {
+            "crash": 3,
+            "domain": 1,
+            "no_code": 1,
+            "ok": 195
+          }
+        },
+        {
+          "seed": 43,
+          "passed": 174,
+          "task_a": 59,
+          "task_b": 115,
+          "n": 200,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "crash": 3,
+            "ok": 197
+          }
+        },
+        {
+          "seed": 44,
+          "passed": 171,
+          "task_a": 59,
+          "task_b": 112,
+          "n": 200,
+          "cap": 0,
+          "restarts": 0,
+          "statuses": {
+            "crash": 2,
+            "domain": 1,
+            "ok": 197
+          }
+        }
+      ]
+    }
+  }
 }

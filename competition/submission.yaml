@@ -84,8 +84,11 @@ agents:
   - name: "Claude Code"
     model: "Claude Sonnet 5.5"
 notes: >-
-  Dev Task A floor was waived after dev-60 and before challenger final outputs.
-  V3 was the only challenger. Bare Gemma passed 25 of 200 on each of seeds
+  The released model scored 42/60 on the development set but 14/15 on Task A,
+  below our preset 15/15 floor; two weight blends and three later retrains did
+  not reach it either. The floor was waived before any final set was opened,
+  and this model was the only challenger run on them. Bare Gemma hit the
+  1536-token cap on 133 to 139 of 200 outputs per seed. Bare Gemma passed 25 of 200 on each of seeds
   42, 43 and 44. The selected checkpoint passed 143, 143 and 144 of 200.
   Matched promotion medians against SFT v2: overall 143 vs 100 of 200,
   Task B 88 vs 44 of 140, Task A 55 vs 56 of 60.

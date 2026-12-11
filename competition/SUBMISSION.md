@@ -8,11 +8,11 @@
 
 ## What changed and why
 
-We fine-tuned Gemma 4 in Halo to write self-contained, executable Python for SVI volatility calibration and American option pricing with discrete dividends. The release uses 1,914 frozen examples and 480 additional Task B examples that passed a numerical verifier. The additional examples use prompts absent from the original training mix. A single generated program is scored against trusted references in a Landlock sandbox.
+We fine-tuned Gemma 4 in Halo to write self-contained, executable Python for SVI volatility calibration and American option pricing with discrete dividends. The release uses 1,914 frozen examples and 480 additional Task B examples that passed a numerical verifier. The additional examples use prompts absent from the original training mix and were sampled from our previous model (SFT v2, checkpoint-171). A single generated program is scored against trusted references in a Landlock sandbox.
 
 ## Result
 
-Mean exact pass rate on the frozen 200-case split: **0.125 → 0.7166666666666667** over seeds 42, 43, and 44. Bare Gemma passed 25 of 200 on each seed. The selected model passed 143, 143, and 144 of 200 (rates 0.715, 0.715, and 0.72). One H200, batch 32, 1,536-token cap, temperature 0.6, top-p 0.95, pinned Halo image and the unchanged no-thinking template. Bare Gemma ran on HF Jobs; the selected model ran on Modal. All outputs were scored locally under Landlock.
+Mean exact pass rate on the frozen 200-case split: **0.125 → 0.7166666666666667** over seeds 42, 43, and 44. Bare Gemma passed 25 of 200 on each seed; 133 to 139 of its 200 answers per seed hit the 1,536-token cap (the selected model: 0 to 3). The selected model passed 143, 143, and 144 of 200 (rates 0.715, 0.715, and 0.72). One H200, batch 32, 1,536-token cap, temperature 0.6, top-p 0.95, pinned Halo image and the unchanged no-thinking template. Bare Gemma ran on HF Jobs; the selected model ran on Modal. All outputs were scored locally under Landlock.
 
 For Best Use of Modal, we used H200 workers for SFT v3, paired final generation, and the clean-checkout smoke. A CPU worker merged the checkpoint into a private Modal Volume, which a fresh worker verified before the smoke.
 
@@ -32,7 +32,7 @@ Reference solutions are computed at run time. With numpy 2.5.5 and scipy 1.18.1 
 
 ## Limits
 
-The benchmark is synthetic and does not certify production pricing. Against SFT v2, Task B improved on both promotion gates, while Task A declined from 56 to 55 of 60 on the matched median and from 13 to 11 of 15 on OOD.
+The benchmark is synthetic and does not certify production pricing. Against SFT v2, Task B improved on both promotion gates, while Task A declined from 56 to 55 of 60 on the matched median and from 13 to 11 of 15 on OOD. The selected model missed our preset development gate on Task A (14 of 15, 15 required), as did two weight blends and three later retrains; we waived that requirement before opening any final set.
 
 ## Acknowledgment
 

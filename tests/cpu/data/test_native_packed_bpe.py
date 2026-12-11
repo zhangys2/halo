@@ -1,6 +1,7 @@
 """Packed raw-text parity with the Hugging Face byte-level BPE pipeline."""
 
 import copy
+import hashlib
 import os
 import shutil
 import struct
@@ -24,7 +25,7 @@ from tokenizers.processors import TemplateProcessing
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
-from halo.data.preprocessed import native_packed_bpe, tokenization
+from halo.data.preprocessed import native_packed_bpe, tokenization, unicode_classes
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.preprocessed.prepare_dataset_tool import bake
@@ -333,7 +334,18 @@ def test_native_unicode_classes_match_hf_across_all_code_points():
     expected[ord("\n")] |= 32
     expected[ord(" ")] |= 64
     expected[ord("/")] |= 128
+    committed = unicode_classes.table()
+    assert committed is not None, "committed table did not load; check the recorded versions"
+    assert committed == bytes(expected)
+    assert hashlib.sha256(committed).hexdigest() == unicode_classes._SHA256
     assert native_packed_bpe._unicode_table() == bytes(expected)
+    assert native_packed_bpe._unicode_table(True) == bytes(expected)
+
+
+def test_native_unicode_table_falls_back_when_versions_differ(monkeypatch):
+    monkeypatch.setattr(unicode_classes, "_VERSIONS", ("0.0.0", "0.0.0"))
+    assert unicode_classes.table() is None
+    assert native_packed_bpe._unicode_table() == native_packed_bpe._build_unicode_table()
 
 
 def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):

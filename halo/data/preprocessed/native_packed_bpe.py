@@ -21,6 +21,8 @@ from tokenizers import PreTokenizedString, Regex
 from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.preprocessed import unicode_classes
+
 logger = logging.getLogger(__name__)
 
 _LOWER_WORD = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
@@ -94,8 +96,8 @@ def _supported_state(tokenizer: PreTrainedTokenizerFast, *, for_fork: bool) -> t
     return state, o200k
 
 
-def _unicode_table(o200k: bool = False) -> bytes:
-    """Get the property memberships from the same regex engine that runs the live HF split."""
+def _build_unicode_table(o200k: bool = False) -> bytes:
+    """Build the class table from the property regexes the live HF split runs."""
     classes = bytearray(0x110000)
     splitters = [Split(Regex(pattern), "removed", invert=True) for pattern in _PROPERTIES]
     folds = Split(Regex(r"(?i:[strevmld]|re|ve|ll)"), "removed", invert=True) if o200k else None
@@ -119,6 +121,12 @@ def _unicode_table(o200k: bool = False) -> bytes:
     classes[ord(" ")] |= 64
     classes[ord("/")] |= 128
     return bytes(classes)
+
+
+def _unicode_table(o200k: bool = False) -> bytes:
+    """Get the class table, using the committed copy when the interpreter matches its versions."""
+    table = unicode_classes.table()
+    return table if table is not None else _build_unicode_table(o200k)
 
 
 def _vocabulary_tables(model: dict) -> tuple[bytes, bytes, bytes]:

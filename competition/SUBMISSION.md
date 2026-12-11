@@ -33,7 +33,7 @@ The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 19.
 
 ## What it builds on
 
-nothing from others. The code is shared with this team's other data-processing submissions.
+The idea of a C BPE encoder compiled at run time, with a fallback to Hugging Face, came from the public descriptions in [Rooster-Cogburn77/halo](https://github.com/Rooster-Cogburn77/halo) and [Droptops/halo](https://github.com/Droptops/halo). No code was copied from any fork; the encoder was written from the tokenizer's serialized rules. The code is shared with this team's other data-processing submissions.
 
 ## Limits
 

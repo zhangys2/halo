@@ -16,7 +16,7 @@ run:
   config: quant/configs/sft-gemma4-26b-lora.yaml
   gpus: 1
   hardware: H200
-  minutes: 18  # Measured 2026-12-10 for v3 on one Modal H200, model download included: frozen eval file, scorer sandbox in baseline mode (Modal has no Landlock). Re-measured for v5 in the release run.
+  minutes: 19  # Measured 2026-12-11 for v5 on one Modal H200, model download included: frozen eval file, scorer in baseline mode because Modal has no Landlock. Same command and hardware as the v3 measurement of 18 minutes (2026-12-10).
 result:
   metric: overall_pass_rate
   unit: fraction

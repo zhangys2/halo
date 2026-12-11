@@ -3,7 +3,7 @@
 - **Track:** `ft-gemma`
 - **Model:** `google/gemma-4-26B-A4B-it`
 - **Team lead:** @zhangys2
-- **Public fork branch:** `ft-gemma-v5`
+- **Public fork branch:** `ft-gemma`
 - **Best-use track:** Best Use of Modal (`modal`)
 
 ## What changed and why

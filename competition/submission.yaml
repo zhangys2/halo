@@ -91,6 +91,8 @@ agents:
     model: "Claude Sonnet 5.5"
   - name: "vibe"
     model: "DeepSeek V4.1 Flash"
+  - name: "grok"
+    model: "Grok 4.7"
 notes: >-
   The dev set was 200 fresh cases (60 Task A, 140 Task B) frozen before any data
   work, and the promotion rule was fixed in advance: v5 had to win on all three
@@ -111,8 +113,8 @@ notes: >-
 limitations: >-
   Synthetic numerical-program benchmarks only; not independently validated
   for production pricing. Relative to v3, gains are concentrated in Task B
-  (mean 90.7 to 110.0 of 140), with Task A moving up slightly on both the dev
-  and held-out sets. Evaluation requires Landlock and a tightly pinned
+  (held-out mean 89.0 to 113.0 of 140), with Task A moving up slightly on both
+  the dev and held-out sets. Evaluation requires Landlock and a tightly pinned
   generation runtime.
 extra:
   model: "google/gemma-4-26B-A4B-it"

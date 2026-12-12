@@ -19,9 +19,9 @@ Packed raw-text preparation in `halo/data/preprocessed/tokenization.py` encodes 
 
 ## Result
 
-The headline is 2301.9 rows/s without the change and 9807.8 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 4.2607. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 54.5 seconds on the base and 21.1 seconds on the candidate.
+The headline is 2303.4 rows/s without the change and 9873.6 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 4.2866. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 54.3 seconds on the base and 21.1 seconds on the candidate.
 
-- whole sample: 2301.9 to 9807.8 rows/s
+- whole sample: 2303.4 to 9873.6 rows/s
 
 ## How to reproduce
 
@@ -37,7 +37,7 @@ The idea of a C BPE encoder compiled at run time, with a fallback to Hugging Fac
 
 ## Limits
 
-The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 9807.8 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
+The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 9873.6 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
 
 ## Acknowledgment
 

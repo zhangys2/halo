@@ -202,11 +202,10 @@ def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[lis
     return tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
 
 
-@contextlib.contextmanager
-def prepare_packed_bpe(
+def _build_native(
     tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int
-) -> Iterator[_Encode | None]:
-    """Compile and check one optional encoder before this map forks its workers."""
+) -> tuple[PreTrainedTokenizerFast | None, _Encode | None]:
+    """Build and check one optional native encoder, returning the ``(fallback, native)`` pair."""
     native = fallback = None
     if tokenizer is not None:
         try:
@@ -230,6 +229,34 @@ def prepare_packed_bpe(
                 logger.info("Using native byte-level BPE for packed text")
         except Exception as exc:
             logger.warning("Native packed-text BPE unavailable (%s); using Hugging Face tokenization", exc)
+    return fallback, native
+
+
+# The encoder :func:`warm_packed_bpe` built, consumed once by the matching :func:`prepare_packed_bpe`. The scratch
+# dir is not part of the key: the built encoder's shared library is already loaded and outlives its temp dir.
+_warmed: tuple[PreTrainedTokenizerFast | None, int, PreTrainedTokenizerFast | None, _Encode | None] | None = None
+
+
+def warm_packed_bpe(tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int) -> None:
+    """Build the encoder the next :func:`prepare_packed_bpe` for the same tokenizer and worker count will use, so a
+    caller can overlap the build with other work."""
+    global _warmed
+    fallback, native = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
+    _warmed = (tokenizer, num_proc, fallback, native)
+
+
+@contextlib.contextmanager
+def prepare_packed_bpe(
+    tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int
+) -> Iterator[_Encode | None]:
+    """Compile and check one optional encoder before this map forks its workers; a warmed one for the same tokenizer
+    is reused as is."""
+    global _warmed
+    if _warmed is not None and _warmed[0] is tokenizer and _warmed[1] == num_proc:
+        _, _, fallback, native = _warmed
+    else:
+        fallback, native = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
+    _warmed = None
     binding = _encoder.set((fallback, native) if fallback is not None else None)
     try:
         yield native

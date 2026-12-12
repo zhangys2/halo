@@ -66,7 +66,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # CPU-only row: organizers said on 2026-12-08 to leave this empty
-  minutes: 2        # the candidate took 19.4 seconds from launch to exit in the kit run, the base 57.3 seconds
+  minutes: 2        # the candidate took 18.5 seconds from launch to exit in the kit run, the base 57.4 seconds
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -78,26 +78,26 @@ run:
 result:
   metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
   unit: "rows/s"
-  baseline: 2121.4  # headline number WITHOUT your change (base commit, or the base model)
-  value: 10840.1    # the same WITH it
+  baseline: 2122.7  # headline number WITHOUT your change (base commit, or the base model)
+  value: 12371.6    # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: null
   conditions: >-
     reference row inkling2-small-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side,
-    3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.1099 (+410.99%): the
+    3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.8283 (+482.83%): the
     geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
     Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
-    Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 57.3/19.4,
-    18.6. Seconds the head's median saves in the clock and from launch to exit: whole sample 37.9/37.9. The
-    head's warm-up launch in the clock over its measured median: whole sample 0.94. CPU seconds in the clock per
-    pinned CPU and second, the median base/head: whole sample 0.80/0.38 by process tree, 0.81/0.38 by cgroup.
+    Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 57.4/18.5,
+    17.1. Seconds the head's median saves in the clock and from launch to exit: whole sample 39.0/38.9. The
+    head's warm-up launch in the clock over its measured median: whole sample 0.89. CPU seconds in the clock per
+    pinned CPU and second, the median base/head: whole sample 0.80/0.44 by process tree, 0.80/0.44 by cgroup.
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "whole sample", baseline: 2121.4, value: 10840.1}
+    - {label: "whole sample", baseline: 2122.7, value: 12371.6}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -194,7 +194,7 @@ notes: >-
 limitations: >-
   The change does not affect the training loop, so the 15 single-step-time points do not apply. Measured only
   on this data-processing row, not the tokenization row, other models, or a GPU training step. The organizers
-  rerun CPU rows on their own machines, so 10840.1 rows/s is not the judged number. Documents that contain a
+  rerun CPU rows on their own machines, so 12371.6 rows/s is not the judged number. Documents that contain a
   complete added-token literal, and documents with a piece over 128 bytes, take the Hugging Face path.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

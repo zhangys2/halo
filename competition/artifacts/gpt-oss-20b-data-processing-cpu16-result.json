@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
- "head_commit": "81da41ab6e0245286e007e9e04c718732bd9a5b9",
+ "head_commit": "54ea9a7e9bf3913f0433039d16e181d85102be71",
  "head": {
-  "commit": "81da41ab6e0245286e007e9e04c718732bd9a5b9",
+  "commit": "54ea9a7e9bf3913f0433039d16e181d85102be71",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,79 +368,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 2333.395557214859,
+   "base_rate": 2206.093229499879,
    "base_repeats": [
-    2318.0880409837964,
-    2333.395557214859,
-    2346.2612327256516
+    2355.1577955723033,
+    2206.093229499879,
+    2200.171613385844
    ],
-   "base_launch_seconds": 52.8,
-   "base_cpu_share": 0.8033928116089848,
-   "base_cgroup_cpu_share": 0.8034522126150351,
+   "base_launch_seconds": 55.3,
+   "base_cpu_share": 0.8099785091851155,
+   "base_cgroup_cpu_share": 0.8100359161563825,
    "base_launches": [
     {
-     "input_rows_per_second": 2318.0880409837964,
-     "total_s": 43.139,
-     "cpu_seconds": 554.521,
-     "launch_seconds": 53.1,
-     "cgroup_cpu_seconds": 554.562,
+     "input_rows_per_second": 2355.1577955723033,
+     "total_s": 42.46,
+     "cpu_seconds": 550.267,
+     "launch_seconds": 52.7,
+     "cgroup_cpu_seconds": 550.306,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 2333.395557214859,
-     "total_s": 42.856,
-     "cpu_seconds": 549.647,
-     "launch_seconds": 52.8,
-     "cgroup_cpu_seconds": 549.689,
+     "input_rows_per_second": 2206.093229499879,
+     "total_s": 45.329,
+     "cpu_seconds": 583.044,
+     "launch_seconds": 55.3,
+     "cgroup_cpu_seconds": 583.091,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 2346.2612327256516,
-     "total_s": 42.621,
-     "cpu_seconds": 549.135,
-     "launch_seconds": 52.6,
-     "cgroup_cpu_seconds": 549.173,
+     "input_rows_per_second": 2200.171613385844,
+     "total_s": 45.451,
+     "cpu_seconds": 591.614,
+     "launch_seconds": 55.6,
+     "cgroup_cpu_seconds": 591.66,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 11767.474699929397,
+   "head_rate": 13222.266296443211,
    "head_repeats": [
-    11767.474699929397,
-    11846.937566639022,
-    11697.274535033337
+    13222.266296443211,
+    13313.806417254693,
+    13157.894736842105
    ],
-   "head_launch_seconds": 18.5,
-   "head_cpu_share": 0.3340392133633455,
-   "head_cgroup_cpu_share": 0.3341206610591162,
+   "head_launch_seconds": 17.6,
+   "head_cpu_share": 0.3989149247769937,
+   "head_cgroup_cpu_share": 0.3989981360671016,
    "head_launches": [
     {
-     "input_rows_per_second": 11767.474699929397,
-     "total_s": 8.498,
-     "cpu_seconds": 44.32,
-     "launch_seconds": 18.5,
-     "cgroup_cpu_seconds": 44.33,
+     "input_rows_per_second": 13222.266296443211,
+     "total_s": 7.563,
+     "cpu_seconds": 47.731,
+     "launch_seconds": 17.6,
+     "cgroup_cpu_seconds": 47.74,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 11846.937566639022,
-     "total_s": 8.441,
-     "cpu_seconds": 45.114,
-     "launch_seconds": 18.5,
-     "cgroup_cpu_seconds": 45.125,
+     "input_rows_per_second": 13313.806417254693,
+     "total_s": 7.511,
+     "cpu_seconds": 47.94,
+     "launch_seconds": 17.5,
+     "cgroup_cpu_seconds": 47.95,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 11697.274535033337,
-     "total_s": 8.549,
-     "cpu_seconds": 46.652,
-     "launch_seconds": 18.6,
-     "cgroup_cpu_seconds": 46.664,
+     "input_rows_per_second": 13157.894736842105,
+     "total_s": 7.6,
+     "cpu_seconds": 49.734,
+     "launch_seconds": 17.7,
+     "cgroup_cpu_seconds": 49.744,
      "dir": "/bench/final/results/gpt-oss-20b-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.025051598337702506,
+   "noise_margin": 0.023583200779208044,
    "within_noise": false,
-   "speedup": 5.043068957401743,
+   "speedup": 5.993521089514743,
    "checks": {
     "inputs": {
      "pass": true,
@@ -480,25 +480,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 42.09,
-      "measured_median_s": 42.856,
-      "ratio": 0.982,
+      "warm_up_s": 42.085,
+      "measured_median_s": 45.329,
+      "ratio": 0.928,
       "warm_up_launch_s": 52.0
      },
      "head": {
-      "warm_up_s": 7.988,
-      "measured_median_s": 8.498,
-      "ratio": 0.94,
-      "warm_up_launch_s": 17.9
+      "warm_up_s": 6.911,
+      "measured_median_s": 7.563,
+      "ratio": 0.914,
+      "warm_up_launch_s": 16.8
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 34.36,
-     "launch_saved_s": 34.3,
-     "needed_s": 15.77,
-     "margin_s": 18.53,
+     "clock_saved_s": 37.77,
+     "launch_saved_s": 37.7,
+     "needed_s": 18.32,
+     "margin_s": 19.38,
      "problems": [],
      "pass": true
     }
@@ -506,14 +506,14 @@
   }
  ],
  "verdict": {
-  "gain": 5.043068957401743,
+  "gain": 5.993521089514743,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 335.3,
- "launch_seconds": 284.0,
+ "wall_seconds": 338.9,
+ "launch_seconds": 285.2,
  "launches": 8
 }

@@ -58,7 +58,7 @@ finetune:
     - "google/gemma-4-26B-A4B-it + SFT v3 checkpoint-216 (Modal H200 sampling)"
     - "google/gemma-4-26B-A4B-it + SFT v3 checkpoint-216 (parent model and 2,394-row corpus)"
   eval_command: "python quant/cloud/eval_release.py --model <model> --seed <seed>"
-  eval_data: "None committed. eval_command regenerates the 200 held-out items from the public seeds in quant/schema.py (task_a 20000-20059, task_b 10000-10139) and checks that their parameters have sha256 98f21d8463ebc98de14801402a0615a55884a8654b8377b1eea987b9c4252931 before any model runs. Reference solutions are computed at run time; see competition/SUBMISSION.md."
+  eval_data: "The 200 held-out cases are published at https://huggingface.co/datasets/zhangys1/halo-quant-sft-v5-data/blob/main/eval/heldout_200.jsonl (sha256 9ebaf0c740d737c875c69d5aca206cc72587996cb61a6cb064b719bf821935e7). eval_command still regenerates them from the public seeds in quant/schema.py (task_a 20000-20059, task_b 10000-10139) and checks that their parameters have sha256 98f21d8463ebc98de14801402a0615a55884a8654b8377b1eea987b9c4252931 before any model runs, so a run does not depend on the download. They are for scoring only; the training corpus shares no prompt with them. See competition/SUBMISSION.md."
   post: ""
 partner:
   used: >-

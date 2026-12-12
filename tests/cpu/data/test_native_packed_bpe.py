@@ -26,8 +26,8 @@ from transformers import PreTrainedTokenizerFast
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.preprocessed import native_packed_bpe, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
-from halo.data.preprocessed.prepare_dataset_tool import bake
+from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, warm_packed_bpe
+from halo.data.preprocessed.prepare_dataset_tool import bake, warm_native_encoder
 from halo.data.preprocessed.tokenization import tokenize_dataset
 
 _DECODER_PROBE = textwrap.dedent(
@@ -384,6 +384,38 @@ def test_native_unicode_classes_match_hf_across_all_code_points():
     expected[ord(" ")] |= 64
     expected[ord("/")] |= 128
     assert native_packed_bpe._unicode_table() == bytes(expected)
+
+
+def test_warm_packed_bpe_is_reused_once_and_matches_the_built_encoder(byte_bpe, tmp_path, monkeypatch):
+    built = []
+    original = native_packed_bpe._build_encoder
+    monkeypatch.setattr(
+        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+    )
+    warm_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1)
+    assert len(built) == 1
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        assert native(["a b", "abc"])[0] == byte_bpe(["a b", "abc"], add_special_tokens=False)["input_ids"]
+    assert len(built) == 1, "the warmed encoder was rebuilt"
+    with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+    assert len(built) == 2, "a warm is consumed once"
+
+
+def test_warm_native_encoder_skips_a_config_off_the_packed_text_path(byte_bpe, tmp_path, monkeypatch):
+    built = []
+    original = native_packed_bpe._build_encoder
+    monkeypatch.setattr(
+        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = SimpleNamespace(mode="text", pack_sequences=False, tokenizer_backend="hf", num_proc=1)
+    warm_native_encoder(byte_bpe, config)
+    assert not built, "a config that does not pack text built an encoder"
+    config.pack_sequences = True
+    warm_native_encoder(byte_bpe, config)
+    assert len(built) == 1, "the packed-text path did not warm the encoder"
 
 
 def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):

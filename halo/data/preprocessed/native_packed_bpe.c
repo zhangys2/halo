@@ -183,8 +183,12 @@ static size_t cut_slot(const Bpe *bpe, uint64_t key) {
 }
 
 static int cut_insert(Bpe *bpe, uint64_t key) {
-    if (bpe->cut_count * 2 >= bpe->cut_mask + 1) {
+    if ((size_t)bpe->cut_count >= (bpe->cut_mask + 1) / 2) {
         size_t capacity = 2 * (bpe->cut_mask + 1);
+        if (capacity < bpe->cut_mask + 1 || capacity > SIZE_MAX / sizeof(*bpe->cut_table)) {
+            PyErr_NoMemory();
+            return -1;
+        }
         uint32_t *table = PyMem_Calloc(capacity, sizeof(*table));
         if (!table)
             return -1;
@@ -196,6 +200,10 @@ static int cut_insert(Bpe *bpe, uint64_t key) {
     }
     if (bpe->cut_count == bpe->cut_capacity) {
         size_t capacity = bpe->cut_capacity ? 2 * bpe->cut_capacity : 1 << 12;
+        if (capacity < bpe->cut_capacity || capacity > SIZE_MAX / sizeof(*bpe->cut_pairs)) {
+            PyErr_NoMemory();
+            return -1;
+        }
         uint64_t *keys = PyMem_Realloc(bpe->cut_pairs, capacity * sizeof(*keys));
         if (!keys)
             return -1;
@@ -472,8 +480,9 @@ static int emit_piece(Bpe *bpe, const unsigned char *start, const unsigned char 
     for (int i = 0; i < produced; i++)
         if (append_id(output, ids[i]) < 0)
             return -1;
-    if (bpe->memo_count < MEMO_ENTRIES && bpe->memo_keys_used + length <= MEMO_KEY_BYTES &&
-        bpe->memo_ids_used + (uint32_t)produced <= MEMO_ID_SLOTS) {
+    size_t key_room = bpe->memo_keys_used <= MEMO_KEY_BYTES ? MEMO_KEY_BYTES - bpe->memo_keys_used : 0;
+    size_t id_room = bpe->memo_ids_used <= MEMO_ID_SLOTS ? MEMO_ID_SLOTS - bpe->memo_ids_used : 0;
+    if (bpe->memo_count < MEMO_ENTRIES && (size_t)length <= key_room && (size_t)produced <= id_room) {
         MemoEntry *entry = &bpe->memo[bpe->memo_count];
         entry->key_start = bpe->memo_keys_used;
         entry->key_length = length;

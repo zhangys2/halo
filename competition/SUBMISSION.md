@@ -19,9 +19,9 @@ Packed raw-text preparation in `halo/data/preprocessed/tokenization.py` encodes 
 
 ## Result
 
-The headline is 2413.2 rows/s without the change and 13730.6 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 5.6898. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 51.3 seconds on the base and 17.2 seconds on the candidate.
+The headline is 2432.7 rows/s without the change and 15026.3 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 6.1769. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 51.0 seconds on the base and 16.6 seconds on the candidate.
 
-- whole sample: 2413.2 to 13730.6 rows/s
+- whole sample: 2432.7 to 15026.3 rows/s
 
 ## How to reproduce
 
@@ -29,7 +29,7 @@ The headline is 2413.2 rows/s without the change and 13730.6 rows/s with it, ove
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
-The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 17.2 seconds from launch to exit in the kit run. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
+The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 16.6 seconds from launch to exit in the kit run. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
 
 ## What it builds on
 
@@ -37,7 +37,7 @@ The idea of a C BPE encoder compiled at run time, with a fallback to Hugging Fac
 
 ## Limits
 
-The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 13730.6 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
+The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 15026.3 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
 
 ## Acknowledgment
 

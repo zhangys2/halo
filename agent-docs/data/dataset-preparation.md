@@ -85,7 +85,9 @@ of the Hugging Face tokenizer.
 If setup fails or the tokenizer differs, the bake uses Hugging Face. Forked maps also use Hugging Face when the
 tokenizer both splits special tokens and defines ordinary added tokens. A complete added-token literal or a byte-level
 piece that exceeds the native merge limit sends the whole document to Hugging Face. The SentencePiece path requires
-the full byte-fallback alphabet and merges over the whole normalized document. All paths encode with
+the full byte-fallback alphabet. It cuts the normalized document wherever no vocabulary token holds the two
+adjacent symbols (`scripts/before_training/verify_gemma_cut_rule.py` derives that table and proves no token
+spans a cut), merges each piece on its own and remembers the ids of the pieces it has already seen. All paths encode with
 `add_special_tokens=False`, so a BOS in a tokenizer's post-processing template does not enter the baked
 document. EOS appending, masks and packing follow the same rules on both paths.
 

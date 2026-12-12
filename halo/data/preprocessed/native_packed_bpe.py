@@ -150,7 +150,27 @@ def _unicode_table(o200k: bool = False) -> bytes:
     return bytes(classes)
 
 
-def _vocabulary_tables(model: dict, profile: _Profile) -> tuple[bytes, bytes, bytes]:
+def _cut_pairs(vocab: dict[str, int]) -> bytes:
+    """The adjacent symbol pairs a vocabulary token holds, one (left, right) u32 pair each, sorted.
+
+    A token's text is the characters it covers, because the only normalizer maps ASCII space to ``▁``. A
+    character boundary no token holds is therefore one no token can span, so the two sides of it merge
+    independently and the pieces concatenate into the whole text's ids.
+    """
+    symbols = {token: index for token, index in vocab.items() if len(token) == 1}
+    blocked = set()
+    for token in vocab:
+        for left, right in zip(token, token[1:], strict=False):
+            first, second = symbols.get(left), symbols.get(right)
+            if first is not None and second is not None:
+                blocked.add((first, second))
+    pairs = array("I")
+    for first, second in sorted(blocked):
+        pairs.extend((first, second))
+    return pairs.tobytes()
+
+
+def _vocabulary_tables(model: dict, profile: _Profile) -> tuple[bytes, bytes, bytes, bytes]:
     vocab = model["vocab"]
     if sorted(vocab.values()) != list(range(len(vocab))):
         raise ValueError("Native BPE requires contiguous, unique vocabulary IDs")
@@ -183,7 +203,8 @@ def _vocabulary_tables(model: dict, profile: _Profile) -> tuple[bytes, bytes, by
     merges = array("I")
     for left, right in model["merges"]:
         merges.extend((vocab[left], vocab[right], vocab[left + right]))
-    return offsets.tobytes(), b"".join(by_id), merges.tobytes()
+    cuts = _cut_pairs(model["vocab"]) if profile == _Profile.SENTENCEPIECE else b""
+    return offsets.tobytes(), b"".join(by_id), merges.tobytes(), cuts
 
 
 def _added_token_tables(state: dict) -> tuple[bytes, bytes]:

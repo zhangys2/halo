@@ -1,6 +1,7 @@
 """Packed raw-text parity with Hugging Face BPE."""
 
 import copy
+import itertools
 import os
 import shutil
 import struct
@@ -416,6 +417,58 @@ def test_warm_native_encoder_skips_a_config_off_the_packed_text_path(byte_bpe, t
     config.pack_sequences = True
     warm_native_encoder(byte_bpe, config)
     assert len(built) == 1, "the packed-text path did not warm the encoder"
+
+
+def test_sentencepiece_cut_pairs_are_the_vocabulary_boundaries():
+    tokenizer = _sentencepiece_tokenizer()
+    supported = native_packed_bpe._supported_state(tokenizer, for_fork=False)
+    assert supported is not None and supported[1] == native_packed_bpe._Profile.SENTENCEPIECE
+    vocab = supported[0]["model"]["vocab"]
+    raw = native_packed_bpe._cut_pairs(vocab)
+    assert len(raw) % 8 == 0
+    packed = struct.unpack(f"{len(raw) // 4}I", raw)
+    table = {(packed[index], packed[index + 1]) for index in range(0, len(packed), 2)}
+    symbols = {token: index for token, index in vocab.items() if len(token) == 1}
+    held = {
+        (symbols[left], symbols[right])
+        for token in vocab
+        for left, right in zip(token, token[1:], strict=False)
+        if left in symbols and right in symbols
+    }
+    assert table == held
+    # The fixture holds exactly the pairs its pieces spell out, so any other boundary is one no token can span.
+    assert table == {
+        (symbols["a"], symbols["a"]),
+        (symbols["a"], symbols["b"]),
+        (symbols["▁"], symbols["a"]),
+        (symbols["▁"], symbols["▁"]),
+    }
+
+
+def test_sentencepiece_cut_boundary_classes_match_hf(tmp_path):
+    tokenizer = _sentencepiece_tokenizer()
+    classes = ["a", "b", "▁", " ", "\n", "\t", "\r", "\x00", "\U0010ffff", "é"]
+    texts = ["", "a", "b", "▁", " ", "\n"]
+    texts += ["".join(pair) for pair in itertools.product(classes, repeat=2)]
+    texts += ["".join(triple) for triple in itertools.product(classes, repeat=3)]
+    texts += [
+        *(character * count for character in ("a", "b", " ", "▁") for count in (1, 2, 3, 4, 17, 128, 129)),
+        "▁a" * 9,
+        "a▁" * 9,
+        "a b",
+        "a  b",
+        " a",
+        "a ",
+        "▁▁b",
+        "b" * 300 + "▁" + "a" * 300,
+        "\U0010ffff\U0010fffe " * 3,
+    ]
+    expected = tokenizer(texts, add_special_tokens=False)["input_ids"]
+    with prepare_packed_bpe(tokenizer, scratch_dir=str(tmp_path), num_proc=1) as native:
+        assert native is not None
+        ids, declined = native(texts)
+        assert not declined
+        assert ids == expected
 
 
 def test_packed_bpe_declines_only_complete_added_tokens(byte_bpe, tmp_path):

@@ -6,10 +6,16 @@
 enum {
     UPPER = 1, LOWER = 2, LETTER = 4, NUMBER = 8, SPACE = 16,
     NEWLINE = 32, ASCII_SPACE = 64, SLASH = 128,
-    MAX_PIECE_BYTES = 128
+    MAX_PIECE_BYTES = 128,
+    /* The SentencePiece piece memo's bounds, per process: each fork remembers its own pieces. */
+    MEMO_SLOTS = 1 << 20, MEMO_ENTRIES = 1 << 19, MEMO_KEY_BYTES = 1 << 22, MEMO_ID_SLOTS = 1 << 21
 };
 
 enum { TEKKEN, O200K, SENTENCEPIECE };
+
+typedef struct {
+    uint32_t key_start, key_length, id_start, id_count;
+} MemoEntry;
 
 typedef struct {
     PyObject *buffers;
@@ -18,6 +24,14 @@ typedef struct {
     uint32_t bytes[256], ascii[128], added_starts[257];
     size_t word_mask, pair_mask;
     int profile;
+    uint64_t *cut_pairs;
+    uint32_t *cut_table, cut_count;
+    size_t cut_mask, cut_capacity;
+    MemoEntry *memo;
+    unsigned char *memo_keys;
+    uint32_t *memo_ids, *memo_table;
+    size_t memo_mask;
+    uint32_t memo_count, memo_keys_used, memo_ids_used;
 } Bpe;
 
 typedef struct {
@@ -89,6 +103,12 @@ static void free_bpe(Bpe *bpe) {
     Py_XDECREF(bpe->buffers);
     PyMem_Free(bpe->words);
     PyMem_Free(bpe->pairs);
+    PyMem_Free(bpe->cut_pairs);
+    PyMem_Free(bpe->cut_table);
+    PyMem_Free(bpe->memo);
+    PyMem_Free(bpe->memo_keys);
+    PyMem_Free(bpe->memo_ids);
+    PyMem_Free(bpe->memo_table);
     PyMem_Free(bpe);
 }
 
@@ -142,16 +162,90 @@ static int index_alphabet(Bpe *bpe) {
     return 0;
 }
 
+static size_t code_point_length(unsigned char first) {
+    if (first < 0x80)
+        return 1;
+    if (first < 0xC0)
+        return 0;
+    if (first < 0xE0)
+        return 2;
+    if (first < 0xF0)
+        return 3;
+    return first < 0xF8 ? 4 : 0;
+}
+
+static size_t cut_slot(const Bpe *bpe, uint64_t key) {
+    size_t slot = (size_t)(key ^ (key >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
+    slot = (slot ^ (slot >> 29)) & bpe->cut_mask;
+    while (bpe->cut_table[slot] && bpe->cut_pairs[bpe->cut_table[slot] - 1] != key)
+        slot = (slot + 1) & bpe->cut_mask;
+    return slot;
+}
+
+static int cut_insert(Bpe *bpe, uint64_t key) {
+    if (bpe->cut_count * 2 >= bpe->cut_mask + 1) {
+        size_t capacity = 2 * (bpe->cut_mask + 1);
+        uint32_t *table = PyMem_Calloc(capacity, sizeof(*table));
+        if (!table)
+            return -1;
+        PyMem_Free(bpe->cut_table);
+        bpe->cut_table = table;
+        bpe->cut_mask = capacity - 1;
+        for (uint32_t index = 0; index < bpe->cut_count; index++)
+            bpe->cut_table[cut_slot(bpe, bpe->cut_pairs[index])] = index + 1;
+    }
+    if (bpe->cut_count == bpe->cut_capacity) {
+        size_t capacity = bpe->cut_capacity ? 2 * bpe->cut_capacity : 1 << 12;
+        uint64_t *keys = PyMem_Realloc(bpe->cut_pairs, capacity * sizeof(*keys));
+        if (!keys)
+            return -1;
+        bpe->cut_pairs = keys;
+        bpe->cut_capacity = capacity;
+    }
+    size_t slot = cut_slot(bpe, key);
+    if (bpe->cut_table[slot])
+        return 0;
+    bpe->cut_pairs[bpe->cut_count] = key;
+    bpe->cut_table[slot] = ++bpe->cut_count;
+    return 0;
+}
+
+/* The boundary between two directly seeded single-code-point symbols can never be crossed when no
+   vocabulary token holds the pair: a token that crossed it would contain both characters adjacently,
+   because a token's text is the characters it covers under the pipeline's only normalizer (ASCII space
+   -> U+2581).  Index the pairs the caller derived from the vocabulary, so the runtime test is one hash
+   probe. */
+static int index_cuts(Bpe *bpe, const unsigned char *pairs, size_t size, uint32_t vocab_count) {
+    bpe->cut_table = PyMem_Calloc(1 << 12, sizeof(*bpe->cut_table));
+    if (!bpe->cut_table) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    bpe->cut_mask = (1 << 12) - 1;
+    for (size_t index = 0; index < size / 8; index++) {
+        uint32_t left = read_u32(pairs, index * 2), right = read_u32(pairs, index * 2 + 1);
+        if (left >= vocab_count || right >= vocab_count)
+            goto invalid;
+        if (cut_insert(bpe, ((uint64_t)left << 32) | right) < 0)
+            return -1;
+    }
+    return 0;
+invalid:
+    PyErr_SetString(PyExc_ValueError, "Invalid native BPE cut pairs");
+    return -1;
+}
+
 static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
-    const unsigned char *offsets, *vocab, *merges, *classes, *added_offsets, *added_tokens;
-    Py_ssize_t offset_size, vocab_size, merge_size, class_size, added_offset_size, added_size;
+    const unsigned char *offsets, *vocab, *merges, *cuts, *classes, *added_offsets, *added_tokens;
+    Py_ssize_t offset_size, vocab_size, merge_size, cut_size, class_size, added_offset_size, added_size;
     int profile;
-    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#i", &offsets, &offset_size, &vocab, &vocab_size,
-                         &merges, &merge_size, &classes, &class_size, &added_offsets, &added_offset_size,
-                         &added_tokens, &added_size, &profile))
+    if (!PyArg_ParseTuple(args, "y#y#y#y#y#y#y#i", &offsets, &offset_size, &vocab, &vocab_size,
+                         &merges, &merge_size, &cuts, &cut_size, &classes, &class_size, &added_offsets,
+                         &added_offset_size, &added_tokens, &added_size, &profile))
         return NULL;
     if (profile < TEKKEN || profile > SENTENCEPIECE ||
-        offset_size < 4 || offset_size % 4 || merge_size % 12 ||
+        offset_size < 4 || offset_size % 4 || merge_size % 12 || cut_size % 8 ||
+        (profile != SENTENCEPIECE && cut_size) ||
         class_size != (profile == SENTENCEPIECE ? 0 : 0x110000) ||
         added_offset_size < 4 || added_offset_size % 4 || added_offset_size / 4 >= UINT32_MAX ||
         offset_size / 4 >= UINT32_MAX || merge_size / 12 >= UINT32_MAX) {
@@ -196,6 +290,8 @@ static PyObject *build(PyObject *Py_UNUSED(self), PyObject *args) {
     }
     if (index_alphabet(bpe) < 0)
         goto invalid;
+    if (profile == SENTENCEPIECE && index_cuts(bpe, cuts, (size_t)cut_size, vocab_count) < 0)
+        goto fail;
     for (uint32_t rank = 0; rank < merge_count; rank++) {
         size_t index = (size_t)rank * 3;
         uint32_t left = read_u32(merges, index), right = read_u32(merges, index + 1);
@@ -282,45 +378,48 @@ static void set_merge_key(uint64_t *tree, size_t pos, uint64_t key) {
     }
 }
 
-static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text, size_t length,
-                                      MergeScratch *scratch) {
-    if (!length)
-        return PyList_New(0);
-    if (length >= UINT32_MAX || length > SIZE_MAX / (sizeof(MergeNode) + 2 * sizeof(uint64_t)))
-        Py_RETURN_NONE;
-    if (length > scratch->capacity) {
-        uint64_t *tree = PyMem_Realloc(scratch->tree, length * (sizeof(MergeNode) + 2 * sizeof(*tree)));
-        if (!tree)
-            return PyErr_NoMemory();
-        scratch->tree = tree;
-        scratch->capacity = length;
+/* The piece memo: piece bytes -> the token ids the merge produced, bounded per process.  Text repeats
+   pieces (words, short lines), so a repeated piece costs one hash probe instead of one merge. */
+static size_t memo_slot(const Bpe *bpe, const unsigned char *key, uint32_t length) {
+    size_t slot = word_hash(key, length) & bpe->memo_mask;
+    while (bpe->memo_table[slot]) {
+        const MemoEntry *entry = &bpe->memo[bpe->memo_table[slot] - 1];
+        if (entry->key_length == length && !memcmp(bpe->memo_keys + entry->key_start, key, length))
+            break;
+        slot = (slot + 1) & bpe->memo_mask;
     }
-    uint64_t *tree = scratch->tree;
-    MergeNode *nodes = (MergeNode *)(tree + 2 * scratch->capacity);
-    uint32_t count = 0;
-    const unsigned char *limit = text + length;
-    // Python's UTF-8 export is valid. ASCII space is replaced by ▁ before symbol lookup.
-    for (const unsigned char *cursor = text; cursor < limit;) {
-        unsigned char first = *cursor;
-        if (first < 0x80) {
-            nodes[count++].id = bpe->ascii[first];
-            cursor++;
-            continue;
-        }
-        size_t width = first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
-        uint32_t id = word_at(bpe, cursor, width);
-        const unsigned char *end = cursor + width;
-        if (id != UINT32_MAX) {
-            nodes[count++].id = id;
-            cursor = end;
-        } else {
-            // All byte IDs were checked at build time, so HF's fused unknown path is unreachable.
-            while (cursor < end)
-                nodes[count++].id = bpe->bytes[*cursor++];
-        }
-    }
+    return slot;
+}
 
-    // One leaf per original position; its rank and position order the live candidates.
+static int memo_alloc(Bpe *bpe) {
+    bpe->memo = PyMem_Malloc(MEMO_ENTRIES * sizeof(*bpe->memo));
+    bpe->memo_keys = PyMem_Malloc(MEMO_KEY_BYTES);
+    bpe->memo_ids = PyMem_Malloc(MEMO_ID_SLOTS * sizeof(*bpe->memo_ids));
+    bpe->memo_table = PyMem_Calloc(MEMO_SLOTS, sizeof(*bpe->memo_table));
+    if (!bpe->memo || !bpe->memo_keys || !bpe->memo_ids || !bpe->memo_table) {
+        PyMem_Free(bpe->memo);
+        PyMem_Free(bpe->memo_keys);
+        PyMem_Free(bpe->memo_ids);
+        PyMem_Free(bpe->memo_table);
+        bpe->memo = NULL;
+        bpe->memo_keys = NULL;
+        bpe->memo_ids = NULL;
+        bpe->memo_table = NULL;
+        PyErr_NoMemory();
+        return -1;
+    }
+    bpe->memo_mask = MEMO_SLOTS - 1;
+    return 0;
+}
+
+/* Merge one piece's seeded symbols in rank order, writing the surviving ids in text order. */
+static int merge_piece(const Bpe *bpe, MergeNode *nodes, uint32_t count, uint32_t *ids, uint64_t *tree) {
+    if (!count)
+        return 0;
+    if (count == 1) {
+        ids[0] = nodes[0].id;
+        return 1;
+    }
     size_t leaf = count;
     for (uint32_t i = 0; i + 1 < count; i++) {
         nodes[i].prev = i - 1;
@@ -332,7 +431,6 @@ static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text,
     tree[2 * leaf - 1] = UINT64_MAX;
     for (size_t i = leaf - 1; i > 0; i--)
         tree[i] = min_key(tree[2 * i], tree[2 * i + 1]);
-
     while (tree[1] != UINT64_MAX) {
         uint64_t best = tree[1];
         uint32_t left = (uint32_t)best, rank = (uint32_t)(best >> 32);
@@ -348,20 +446,122 @@ static PyObject *encode_sentencepiece(const Bpe *bpe, const unsigned char *text,
         set_merge_key(tree, leaf + left, merge_key(bpe, nodes, left, after));
         count--;
     }
+    uint32_t index = 0;
+    for (uint32_t i = 0; i != UINT32_MAX; i = nodes[i].next)
+        ids[index++] = nodes[i].id;
+    return (int)index;
+}
 
-    PyObject *output = PyList_New(count);
+/* Encode one piece: a memo hit copies its ids, a miss merges the seeded symbols and remembers the piece. */
+static int emit_piece(Bpe *bpe, const unsigned char *start, const unsigned char *end, MergeNode *nodes,
+                      uint32_t count, uint32_t *ids, uint64_t *tree, PyObject *output) {
+    uint32_t length = (uint32_t)(end - start);
+    if (!count)
+        return 0;
+    size_t slot = memo_slot(bpe, start, length);
+    if (bpe->memo_table[slot]) {
+        const MemoEntry *entry = &bpe->memo[bpe->memo_table[slot] - 1];
+        for (uint32_t i = 0; i < entry->id_count; i++)
+            if (append_id(output, bpe->memo_ids[entry->id_start + i]) < 0)
+                return -1;
+        return 0;
+    }
+    int produced = merge_piece(bpe, nodes, count, ids, tree);
+    if (produced < 0)
+        return -1;
+    for (int i = 0; i < produced; i++)
+        if (append_id(output, ids[i]) < 0)
+            return -1;
+    if (bpe->memo_count < MEMO_ENTRIES && bpe->memo_keys_used + length <= MEMO_KEY_BYTES &&
+        bpe->memo_ids_used + (uint32_t)produced <= MEMO_ID_SLOTS) {
+        MemoEntry *entry = &bpe->memo[bpe->memo_count];
+        entry->key_start = bpe->memo_keys_used;
+        entry->key_length = length;
+        memcpy(bpe->memo_keys + bpe->memo_keys_used, start, length);
+        bpe->memo_keys_used += length;
+        entry->id_start = bpe->memo_ids_used;
+        entry->id_count = (uint32_t)produced;
+        memcpy(bpe->memo_ids + bpe->memo_ids_used, ids, (size_t)produced * sizeof(*ids));
+        bpe->memo_ids_used += (uint32_t)produced;
+        bpe->memo_table[slot] = ++bpe->memo_count;
+    }
+    return 0;
+}
+
+static PyObject *encode_sentencepiece(Bpe *bpe, const unsigned char *text, size_t length,
+                                      MergeScratch *scratch) {
+    if (!length)
+        return PyList_New(0);
+    if (length >= UINT32_MAX ||
+        length > SIZE_MAX / (2 * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(MergeNode)))
+        Py_RETURN_NONE;
+    if (length > scratch->capacity) {
+        uint64_t *tree = PyMem_Realloc(scratch->tree,
+                                       length * (2 * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(MergeNode)));
+        if (!tree)
+            return PyErr_NoMemory();
+        scratch->tree = tree;
+        scratch->capacity = length;
+    }
+    if (!bpe->memo_table && memo_alloc(bpe) < 0)
+        return NULL;
+    size_t capacity = scratch->capacity;
+    uint64_t *tree = scratch->tree;
+    uint32_t *ids = (uint32_t *)(tree + 2 * capacity);
+    MergeNode *nodes = (MergeNode *)(ids + capacity);
+    PyObject *output = PyList_New(0);
     if (!output)
         return NULL;
-    uint32_t index = 0;
-    for (uint32_t i = 0; i != UINT32_MAX; i = nodes[i].next) {
-        PyObject *id = PyLong_FromUnsignedLong(nodes[i].id);
-        if (!id) {
-            Py_DECREF(output);
-            return NULL;
+    // Python's UTF-8 export is valid. ASCII space is replaced by ▁ before symbol lookup. A boundary with
+    // no table entry separates two pieces that no token can span, so cutting there is exact.
+    const unsigned char *limit = text + length, *start = text;
+    uint32_t count = 0, previous = UINT32_MAX;
+    int previous_direct = 0;
+    for (const unsigned char *cursor = text; cursor < limit;) {
+        const unsigned char *symbol = cursor;
+        uint32_t id;
+        int direct;
+        unsigned char first = *cursor;
+        if (first < 0x80) {
+            id = bpe->ascii[first];
+            // A byte-fallback symbol is not a character token, so no token can be cut away from it.
+            direct = id != bpe->bytes[first];
+            cursor++;
+        } else {
+            size_t width = code_point_length(first);
+            if (!width)
+                width = 1;
+            if ((id = word_at(bpe, cursor, width)) == UINT32_MAX) {
+                // All byte IDs were checked at build time, so HF's fused unknown path is unreachable.
+                for (const unsigned char *end = cursor + width; cursor < end; cursor++)
+                    nodes[count++].id = bpe->bytes[*cursor];
+                // A byte run is never cut away from the symbol after it.
+                previous = UINT32_MAX;
+                previous_direct = 0;
+                continue;
+            }
+            direct = 1;
+            cursor += width;
         }
-        PyList_SET_ITEM(output, index++, id);
+        if (previous_direct && direct &&
+            !bpe->cut_table[cut_slot(bpe, ((uint64_t)previous << 32) | id)]) {
+            if (emit_piece(bpe, start, symbol, nodes, count, ids, tree, output) < 0)
+                goto fail;
+            start = symbol;
+            count = 0;
+            previous = UINT32_MAX;
+            previous_direct = 0;
+        }
+        nodes[count++].id = id;
+        previous = id;
+        previous_direct = direct;
     }
+    if (emit_piece(bpe, start, limit, nodes, count, ids, tree, output) < 0)
+        goto fail;
     return output;
+fail:
+    Py_DECREF(output);
+    return NULL;
 }
 
 static inline __attribute__((always_inline)) int read_character(const Bpe *bpe, const unsigned char *text,
@@ -559,7 +759,7 @@ static int contains_added_token(const Bpe *bpe, const unsigned char *text, const
     return 0;
 }
 
-static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj, MergeScratch *scratch) {
+static PyObject *encode_document(Bpe *bpe, PyObject *text_obj, MergeScratch *scratch) {
     Py_ssize_t size;
     const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
     if (!text) {
@@ -600,7 +800,7 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *capsule, *texts;
     if (!PyArg_ParseTuple(args, "OO!", &capsule, &PyList_Type, &texts))
         return NULL;
-    const Bpe *bpe = PyCapsule_GetPointer(capsule, "_halo_packed_bpe");
+    Bpe *bpe = PyCapsule_GetPointer(capsule, "_halo_packed_bpe");
     if (!bpe)
         return NULL;
     Py_ssize_t size = PyList_GET_SIZE(texts);

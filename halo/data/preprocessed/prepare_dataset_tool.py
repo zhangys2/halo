@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -14,13 +15,19 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.native_packed_bpe import warm_packed_bpe
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -283,6 +290,22 @@ def bake(
     logger.info("=" * 60)
 
 
+def warm_native_encoder(tokenizer_or_processor, config: PreprocessingConfig) -> None:
+    """Build the packed-text encoder the bake will use, for the same tokenizer, scratch dir and worker count
+    :func:`tokenize_dataset` resolves, so its cost overlaps the input load. A no-op off that path."""
+    if (
+        config.mode == "text"
+        and config.pack_sequences
+        and config.tokenizer_backend == "hf"
+        and isinstance(tokenizer_or_processor, PreTrainedTokenizerFast)
+    ):
+        warm_packed_bpe(
+            tokenizer_or_processor,
+            scratch_dir=ensure_cache_dir(),
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -344,8 +367,13 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        # The input load is independent of the tokenizer and the encoder build, so it runs in a worker while the main
+        # thread loads the tokenizer and builds the encoder: downstream, both feed only the bake.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            dataset_future = pool.submit(load_input_dataset, args)
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            warm_native_encoder(tokenizer_or_processor, config)
+            dataset = dataset_future.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

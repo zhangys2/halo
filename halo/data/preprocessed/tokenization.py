@@ -30,9 +30,9 @@ from halo.data.pipeline.coordinated_map import (
     resolve_map_num_proc,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example, report_rejected_rows
-from halo.data.preprocessed.inproc_tokenize import tokenize_packed_text_inproc
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.inproc_tokenize import tokenize_packed_text_inproc
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -282,9 +282,7 @@ def tokenize_dataset(
         and config.text_field in dataset.column_names
     )
     if batched_packed_text:
-        inproc = tokenize_packed_text_inproc(
-            dataset, tokenizer, config, split_name, scratch_dir=ensure_cache_dir()
-        )
+        inproc = tokenize_packed_text_inproc(dataset, tokenizer, config, split_name, scratch_dir=ensure_cache_dir())
         if inproc is not None:
             rows, rejected = inproc
             if rejected:

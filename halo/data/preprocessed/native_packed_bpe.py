@@ -13,9 +13,9 @@ import sysconfig
 import tempfile
 from array import array
 from collections.abc import Callable, Iterator
-from typing import Any
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 import multiprocess
 import pyarrow as pa

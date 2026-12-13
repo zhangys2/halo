@@ -26,8 +26,8 @@ from halo.data.pipeline.coordinated_map import (
     resolve_map_num_proc,
     scratch_dataset_maps,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.inproc_tokenize import warm_flat_encoder
+from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import warm_packed_bpe
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column

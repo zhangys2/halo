@@ -23,9 +23,9 @@ from datasets import Dataset
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import dataset_map_scratch_active, resolve_map_num_proc
-from halo.runtime.ranks import get_global_rank
 from halo.data.preprocessed import native_packed_bpe as native
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +86,7 @@ def _take(tokenizer: PreTrainedTokenizerFast, *, scratch_dir: str) -> _Flat | No
     return flat
 
 
-def supports_inproc_tokenization(
-    dataset: Dataset, tokenizer: Any, config: PreprocessingConfig
-) -> bool:
+def supports_inproc_tokenization(dataset: Dataset, tokenizer: Any, config: PreprocessingConfig) -> bool:
     """Whether this split can be tokenized in process: a packed raw-text split of an unindexed string column."""
     if config.mode != "text" or not config.pack_sequences or config.tokenizer_backend != "hf":
         return False

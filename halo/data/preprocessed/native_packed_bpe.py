@@ -13,10 +13,12 @@ import sysconfig
 import tempfile
 from array import array
 from collections.abc import Callable, Iterator
+from typing import Any
 from contextvars import ContextVar
 from pathlib import Path
 
 import multiprocess
+import pyarrow as pa
 from tokenizers import PreTokenizedString, Regex
 from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
@@ -46,6 +48,8 @@ _PROPERTIES = (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
 _PROBE = (" ABCDef hiJK /!\r\n\r/\t   z", "e\u0301 é ǅ Ⅷ١ 一 𐐀𐐨😀", "\x00a\x01 \u00a0\u2003\n \v")
 
 type _Encode = Callable[[list[str]], tuple[list[list[int]], list[int]]]
+# (Arrow array, first row, row count, eos id or -1) -> (offsets bytes, int32 id bytes, declined rows)
+type _FlatEncode = Callable[[Any, int, int, int], tuple[bytes, bytes, list[int]]]
 
 # Fork workers inherit both encoders; a native failure disables only the native one in that worker.
 _encoder: ContextVar[tuple[PreTrainedTokenizerFast, _Encode | None] | None] = ContextVar("packed_bpe", default=None)
@@ -137,7 +141,8 @@ def _added_token_tables(state: dict) -> tuple[bytes, bytes]:
     return offsets.tobytes(), b"".join(literals)
 
 
-def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
+def _load_module(compiler: str, scratch_dir: str):
+    """Compile the C source in a temp dir and load the extension module from it; the library is unlinked at exit."""
     name = "_halo_packed_bpe"
     with tempfile.TemporaryDirectory(prefix="halo-packed-bpe-", dir=scratch_dir) as directory:
         library = Path(directory) / f"{name}.so"
@@ -164,8 +169,34 @@ def _build_encoder(compiler: str, state: dict, scratch_dir: str) -> _Encode:
             raise ImportError(f"Cannot load {name}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    return module
+
+
+def _flat_array(encode_flat: Callable, array: pa.Array, start: int, count: int, eos_id: int):
+    """Encode ``count`` rows of an Arrow string array from row ``start``, handing the C encoder the array's own buffers
+    (no copy, no Python string per row) and the array's base offset so a sliced view addresses the right rows."""
+    validity, offsets, values = array.buffers()[:3]
+    return encode_flat(
+        offsets.address,
+        offsets.size,
+        values.address,
+        values.size,
+        validity.address if validity is not None else 0,
+        validity.size if validity is not None else 0,
+        array.offset + start,
+        count,
+        pa.types.is_large_string(array.type),
+        eos_id,
+    )
+
+
+def _build_encoders(compiler: str, state: dict, scratch_dir: str) -> tuple[_Encode, _FlatEncode]:
+    """Compile the C source once and return ``(per-document encode, flat encode)`` over the one built engine."""
+    module = _load_module(compiler, scratch_dir)
     data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), *_added_token_tables(state))
-    return functools.partial(module.encode, data)
+    return functools.partial(module.encode, data), functools.partial(
+        _flat_array, functools.partial(module.encode_flat, data)
+    )
 
 
 def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:
@@ -174,9 +205,9 @@ def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[lis
 
 def _build_native(
     tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int
-) -> tuple[PreTrainedTokenizerFast | None, _Encode | None]:
-    """Build and check one optional native encoder, returning the ``(fallback, native)`` pair."""
-    native = fallback = None
+) -> tuple[PreTrainedTokenizerFast | None, _Encode | None, _FlatEncode | None]:
+    """Build and check the native encoders, returning the ``(fallback, per-document, flat)`` triple."""
+    native = fallback = flat = None
     if tokenizer is not None:
         try:
             if num_proc > 1 and multiprocess.get_start_method() != "fork":
@@ -185,7 +216,7 @@ def _build_native(
                 compiler = shutil.which("gcc")
                 if compiler is None:
                     raise FileNotFoundError("gcc not found")
-                candidate = _build_encoder(compiler, state, scratch_dir)
+                candidate, flat = _build_encoders(compiler, state, scratch_dir)
                 # A live caller's Rust tokenizer may be locked by another thread when the workers fork.
                 probe_tokenizer = copy.deepcopy(tokenizer) if num_proc > 1 else tokenizer
                 probe = list(_PROBE)
@@ -196,20 +227,48 @@ def _build_native(
                 logger.info("Using native byte-level BPE for packed text")
         except Exception as exc:
             logger.warning("Native packed-text BPE unavailable (%s); using Hugging Face tokenization", exc)
-    return fallback, native
+    return fallback, native, flat
 
 
 # The encoder :func:`warm_packed_bpe` built, consumed once by the matching :func:`prepare_packed_bpe`. The scratch
 # dir is not part of the key: the built encoder's shared library is already loaded and outlives its temp dir.
 _warmed: tuple[PreTrainedTokenizerFast | None, int, PreTrainedTokenizerFast | None, _Encode | None] | None = None
 
+# The flat encoder from the same build, for the in-process bake; the engine behind it is shared with ``_warmed``.
+_flat_warmed: tuple[PreTrainedTokenizerFast | None, _FlatEncode] | None = None
+
 
 def warm_packed_bpe(tokenizer: PreTrainedTokenizerFast | None, *, scratch_dir: str, num_proc: int) -> None:
-    """Build the encoder the next :func:`prepare_packed_bpe` for the same tokenizer and worker count will use, so a
-    caller can overlap the build with other work."""
-    global _warmed
-    fallback, native = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
+    """Build the encoders the next :func:`prepare_packed_bpe` and the in-process bake will use, so a caller can overlap
+    the compile with other work."""
+    global _warmed, _flat_warmed
+    fallback, native, flat = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
     _warmed = (tokenizer, num_proc, fallback, native)
+    _flat_warmed = (tokenizer, flat) if tokenizer is not None and flat is not None else None
+
+
+def take_flat_encoder(tokenizer: PreTrainedTokenizerFast) -> _FlatEncode | None:
+    """The flat encoder :func:`warm_packed_bpe` built for this tokenizer, consumed once; None when it built none."""
+    global _flat_warmed
+    if _flat_warmed is not None and _flat_warmed[0] is tokenizer:
+        flat = _flat_warmed[1]
+        _flat_warmed = None
+        return flat
+    return None
+
+
+def build_flat_encoder(tokenizer: PreTrainedTokenizerFast, *, scratch_dir: str) -> _FlatEncode | None:
+    """Build and check a flat encoder now, for a bake that was not warmed; None when the contract does not hold."""
+    try:
+        state = _supported_state(tokenizer, for_fork=False)
+        compiler = shutil.which("gcc")
+        if state is None or compiler is None:
+            return None
+        _, flat = _build_encoders(compiler, state, scratch_dir)
+        return flat
+    except Exception as exc:
+        logger.warning("Flat packed-text BPE unavailable (%s)", exc)
+        return None
 
 
 @contextlib.contextmanager
@@ -222,7 +281,7 @@ def prepare_packed_bpe(
     if _warmed is not None and _warmed[0] is tokenizer and _warmed[1] == num_proc:
         _, _, fallback, native = _warmed
     else:
-        fallback, native = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
+        fallback, native, _flat = _build_native(tokenizer, scratch_dir=scratch_dir, num_proc=num_proc)
     _warmed = None
     binding = _encoder.set((fallback, native) if fallback is not None else None)
     try:

@@ -15,13 +15,13 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Packed raw-text preparation in `halo/data/preprocessed/tokenization.py` encodes 64 documents at a time, drops rejected rows with an Arrow mask instead of Dataset.filter, and encodes them with a native byte-level BPE built from the loaded Inkling 2 tokenizer, including its o200k-style split rule. The C source (`native_packed_bpe.c`) is compiled at run time with the image's gcc into a temporary directory. Forked map workers inherit the encoder and a copy of the tokenizer instead of unpickling it. Inside the ephemeral packed-text bake the same encoder reads the Arrow string buffers with the GIL released and packs in that process, so the per-example datasets map does not run. An unsupported tokenizer, a missing compiler, or any other case the flat encoder does not take still uses the existing path, and a complete added-token literal, no gcc, a compile failure, or unusable scratch falls back to the Hugging Face tokenizer. On inkling2-small-data-processing-cpu16 the packed input_ids and seq_lengths match the base, and the sample goes from 2145.3 to 20708.2 input rows/s. Chat, vision, and other tokenizer paths are unchanged.
+For eligible single-file local Parquet packed-text bakes (BFD, text mode, HF tokenizer, no held-out split, num_shards=1), halo/data/preprocessed/packed_parquet.py streams 1,000-row Arrow record batches while overlapping GCC compilation and initial decode with tokenizer loading, encodes rows in threads with the GIL released using the native C byte-level BPE encoder built from the live o200k byte-level BPE tokenizer (native_packed_bpe.c), packs each 1,000-kept-document group natively in C (pack_bfd, matching TRL's _pack_bfd / _SegmentTree semantics), and writes Arrow int32 columns directly through stamp_prepared_dataset with no map cache or fork pickling. Any unsupported source, config, tokenizer, missing gcc, or probe mismatch falls back to the existing bake path; rare declined documents fall back to Hugging Face. On inkling2-small-data-processing-cpu16 all packed input_ids and seq_lengths digests match the base, and throughput goes from 2118.2 to 33783.8 input rows/s (15.9493x; median launch-to-exit 57.4s to 13.0s). Chat, vision, and unsupported tokenizer or dataset paths are unchanged.
 
 ## Result
 
-The headline is 2145.3 rows/s without the change and 20708.2 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 9.6527. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 56.7 seconds on the base and 15.1 seconds on the candidate.
+The headline is 2118.2 rows/s without the change and 33783.8 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 15.9493 (+1494.93%). The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 57.4 seconds on the base and 13.0 seconds on the candidate.
 
-- whole sample: 2145.3 to 20708.2 rows/s
+- whole sample: 2118.2 to 33783.8 rows/s
 
 ## How to reproduce
 
@@ -29,15 +29,15 @@ The headline is 2145.3 rows/s without the change and 20708.2 rows/s with it, ove
 python scripts/benchmarks/reference/compare.py measure inkling2-small-data-processing-cpu16
 ```
 
-The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 15.1 seconds from launch to exit in the kit run, the base 56.7 seconds. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
+The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 13.0 seconds from launch to exit in the kit run. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
 
 ## What it builds on
 
-The idea of a C BPE encoder compiled at run time, with a fallback to Hugging Face, came from the public descriptions in [Rooster-Cogburn77/halo](https://github.com/Rooster-Cogburn77/halo) and [Droptops/halo](https://github.com/Droptops/halo). The in-process bake — reading the Arrow string buffers with the GIL released and packing in the same process — follows the public analysis of those entries. No code was copied from any fork; the encoder was written from the tokenizer's serialized rules. The code is shared with this team's other data-processing submissions.
+The runtime-compiled C BPE encoder with Hugging Face fallback came from public descriptions in [Rooster-Cogburn77/halo](https://github.com/Rooster-Cogburn77/halo) and [Droptops/halo](https://github.com/Droptops/halo). The in-process Arrow bake followed our clean-room study of Rooster-Cogburn77's public descriptions, and the streamed Parquet-to-native-encode-and-pack pipeline draws on public descriptions from [James-Begin/halo](https://github.com/James-Begin/halo) and [alexgaoth/halo](https://github.com/alexgaoth/halo). No code was copied from any fork; all code was written independently and differential-tested against Hugging Face and TRL's `_pack_bfd`.
 
 ## Limits
 
-The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 20708.2 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
+The change does not affect the training loop, so single-step-time points do not apply. Measured only on inkling2-small-data-processing-cpu16, not the tokenization row or a GPU training step. Organizers rerun CPU rows on their own machines, so 33783.8 rows/s is not the judged number. The fused Parquet path is narrowly gated to single-file local Parquet (no Hugging Face schema metadata), text mode, HF tokenizer backend, BFD packing, no held-out split, num_shards=1, no completion-only training, no VLM/image columns, string/large_string text column, and available gcc; all other inputs decline to the regular bake path. Documents containing a complete added-token literal or a piece over 128 bytes fall back to Hugging Face. `final_review` is false.
 
 ## Acknowledgment
 

@@ -31,7 +31,7 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Native byte-level BPE, batched tokenization and Arrow rejection for packed text"
+title: "Native byte-level BPE, with the packed-text bake tokenized and packed in process"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
@@ -39,12 +39,16 @@ description: >-
   rejected rows with an Arrow mask instead of Dataset.filter, and encodes them with a native byte-level BPE
   built from the loaded Muse Glimmer tokenizer, including its o200k-style split rule. The C source
   (native_packed_bpe.c) is compiled at run time with the image's gcc into a temporary directory. Forked map
-  workers inherit the encoder and a copy of the tokenizer instead of unpickling it. Any unsupported case
-  (other tokenizer, a complete added-token literal in the text, no gcc, compile failure, unusable scratch)
-  falls back to the Hugging Face tokenizer. Packed text is encoded without special tokens, so the tokenizer
+  workers inherit the encoder and a copy of the tokenizer instead of unpickling it. Inside the ephemeral
+  packed-text bake the same encoder reads the Arrow string buffers with the GIL released and packs in that
+  process, so the per-example datasets map does not run; an unsupported tokenizer, a missing compiler, or any
+  other case the flat encoder does not take still uses the existing path. Any unsupported case (other
+  tokenizer, a complete added-token literal in the text, no gcc, compile failure, unusable scratch) falls
+  back to the Hugging Face tokenizer. Packed text is encoded without special tokens, so the tokenizer
   template's <|begin_of_text|> is not added, as on the stock path. On muse-glimmer-30b-data-processing-cpu16
-  the packed input_ids and seq_lengths match the base, and the sample goes from 2106.6 to 10742.3 input
-  rows/s.
+  the packed input_ids and seq_lengths match the base, and the sample goes from 2137.0 to 18450.2 input
+  rows/s. The in-process bake follows the public analysis of the Rooster-Cogburn77 and Droptops entries; no
+  code was copied.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -68,7 +72,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # CPU-only row: organizers said on 2026-12-08 to leave this empty
-  minutes: 2        # the candidate took 18.4 seconds from launch to exit in the kit run, the base 57.3 seconds
+  minutes: 2        # the candidate took 15.9 seconds from launch to exit in the kit run, the base 57.2 seconds
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -80,26 +84,26 @@ run:
 result:
   metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
   unit: "rows/s"
-  baseline: 2128.6  # headline number WITHOUT your change (base commit, or the base model)
-  value: 12434.7    # the same WITH it
+  baseline: 2137.0  # headline number WITHOUT your change (base commit, or the base model)
+  value: 18450.2    # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: null
   conditions: >-
     reference row muse-glimmer-30b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side,
-    3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.8417 (+484.17%): the
+    3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 8.6338 (+763.38%): the
     geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
     Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
-    Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 57.3/18.4,
-    17.5. Seconds the head's median saves in the clock and from launch to exit: whole sample 38.9/38.9. The
-    head's warm-up launch in the clock over its measured median: whole sample 0.90. CPU seconds in the clock per
-    pinned CPU and second, the median base/head: whole sample 0.79/0.39 by process tree, 0.79/0.39 by cgroup.
+    Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 57.2/15.9,
+    15.6. Seconds the head's median saves in the clock and from launch to exit: whole sample 41.4/41.3. The
+    head's warm-up launch in the clock over its measured median: whole sample 0.95. CPU seconds in the clock per
+    pinned CPU and second, the median base/head: whole sample 0.81/0.21 by process tree, 0.81/0.21 by cgroup.
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "whole sample", baseline: 2128.6, value: 12434.7}
+    - {label: "whole sample", baseline: 2137.0, value: 18450.2}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -169,7 +173,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on:          # the idea of a run-time-compiled C BPE encoder with a Hugging Face fallback; no code copied
+builds_on:          # the in-process bake and the run-time C BPE, from the public analysis of those forks; no code copied
   - https://github.com/Rooster-Cogburn77/halo
   - https://github.com/Droptops/halo
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
@@ -196,7 +200,7 @@ notes: >-
 limitations: >-
   The change does not affect the training loop, so the 15 single-step-time points do not apply. Measured only
   on this data-processing row, not the tokenization row, other models, or a GPU training step. The organizers
-  rerun CPU rows on their own machines, so 12434.7 rows/s is not the judged number. Documents that contain a
+  rerun CPU rows on their own machines, so 18450.2 rows/s is not the judged number. Documents that contain a
   complete added-token literal, and documents with a piece over 128 bytes, take the Hugging Face path.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

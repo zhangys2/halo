@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -471,6 +472,8 @@ typedef struct {
 static int sink_push(IdSink *sink, uint32_t id) {
     if (sink->failed)
         return -1;
+    if (sink->count == INT32_MAX)
+        return -1;
     if (sink->count == sink->capacity) {
         size_t capacity = sink->capacity ? sink->capacity * 2 : 4096;
         int32_t *grown = realloc(sink->ids, capacity * sizeof(*grown));
@@ -568,7 +571,8 @@ static PyObject *encode_flat(PyObject *Py_UNUSED(self), PyObject *args) {
     const unsigned char *offsets = (const unsigned char *)(uintptr_t)offsets_address;
     const unsigned char *data = (const unsigned char *)(uintptr_t)data_address;
     const unsigned char *validity = (const unsigned char *)(uintptr_t)validity_address;
-    if (!offsets || !data || data_size < 0)
+    if (!offsets || (!data && data_size) ||
+        (validity && validity_size < (row_start + row_count + 7) / 8))
         return PyErr_Format(PyExc_ValueError, "Invalid text column buffers");
     const size_t rows = (size_t)row_count;
     int32_t *counts = calloc(rows + 1, sizeof(*counts));
@@ -593,7 +597,8 @@ static PyObject *encode_flat(PyObject *Py_UNUSED(self), PyObject *args) {
             break;
         }
         int present = !validity || (validity[index >> 3] >> (index & 7)) & 1;
-        int status = present ? encode_row_sink(bpe, data + start, (size_t)(end - start), &sink, eos_id) : 0;
+        int status = present && end > start
+            ? encode_row_sink(bpe, data + start, (size_t)(end - start), &sink, eos_id) : 0;
         if (status == -2) {
             failed = 1;
             break;
@@ -650,6 +655,188 @@ static PyObject *encode_flat(PyObject *Py_UNUSED(self), PyObject *args) {
     return result;
 }
 
+typedef struct {
+    const unsigned char *ids;
+    int32_t length, order, bin;
+} PackDocument;
+
+typedef struct {
+    int32_t tokens, documents;
+} PackBin;
+
+typedef struct {
+    int32_t free, bin;
+} PackSpace;
+
+static int compare_documents(const void *left, const void *right) {
+    const PackDocument *a = left, *b = right;
+    return a->length == b->length ? a->order - b->order : b->length - a->length;
+}
+
+static int32_t find_space(const PackSpace *active, int32_t size, int32_t free, int after_equal) {
+    int32_t first = 0;
+    while (first < size) {
+        int32_t middle = first + (size - first) / 2;
+        if (active[middle].free < free || (after_equal && active[middle].free == free))
+            first = middle + 1;
+        else
+            size = middle;
+    }
+    return first;
+}
+
+static int32_t assign_bins(PackDocument *documents, PackBin *bins, PackSpace *active,
+                           int32_t count, int32_t capacity) {
+    qsort(documents, count, sizeof(*documents), compare_documents);
+    int32_t bin_count = 0, active_count = 0;
+    for (int32_t i = 0; i < count; i++) {
+        PackDocument *doc = &documents[i];
+        int32_t at = find_space(active, active_count, doc->length, 0);
+        int32_t bin, free;
+        if (at == active_count) {
+            bin = bin_count++;
+            free = capacity;
+        } else {
+            bin = active[at].bin;
+            free = active[at].free;
+            active_count--;
+            memmove(active + at, active + at + 1, (active_count - at) * sizeof(*active));
+        }
+        doc->bin = bin;
+        bins[bin].tokens += doc->length;
+        bins[bin].documents++;
+        free -= doc->length;
+        if (free) {
+            at = find_space(active, active_count, free, 1);
+            memmove(active + at + 1, active + at, (active_count - at) * sizeof(*active));
+            active[at] = (PackSpace){free, bin};
+            active_count++;
+        }
+    }
+    return bin_count;
+}
+
+typedef struct {
+    Py_buffer offsets, ids;
+    Py_ssize_t first, end;
+} PackSpan;
+
+/* Input spans may cross encode calls; output offsets and children are Arrow int32 buffers. */
+static PyObject *pack_bfd(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *spans;
+    int capacity, count;
+    if (!PyArg_ParseTuple(args, "O!ii", &PyList_Type, &spans, &capacity, &count))
+        return NULL;
+    if (count < 1 || capacity < 1)
+        return PyErr_Format(PyExc_ValueError, "BFD needs nonempty documents and a positive capacity");
+
+    Py_ssize_t span_count = PyList_GET_SIZE(spans);
+    PackSpan *input = PyMem_Calloc(span_count, sizeof(*input));
+    PackDocument *documents = PyMem_Malloc((size_t)count * sizeof(*documents));
+    PackBin *bins = PyMem_Calloc(count, sizeof(*bins));
+    PackSpace *active = PyMem_Malloc((size_t)count * sizeof(*active));
+    PyObject *offsets = NULL, *ids = NULL, *length_offsets = NULL, *lengths = NULL, *result = NULL;
+    if (!input || !documents || !bins || !active) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    for (Py_ssize_t i = 0; i < span_count; i++) {
+        PackSpan *span = &input[i];
+        if (!PyArg_ParseTuple(PyList_GET_ITEM(spans, i), "y*y*nn", &span->offsets, &span->ids,
+                              &span->first, &span->end))
+            goto done;
+        if (span->first < 0 || span->end < span->first ||
+            span->end >= span->offsets.len / (Py_ssize_t)sizeof(int32_t)) {
+            PyErr_SetString(PyExc_ValueError, "Invalid document span for BFD");
+            goto done;
+        }
+    }
+
+    int failed = 0;
+    int32_t seen = 0, bin_count = 0;
+    int64_t tokens = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t i = 0; i < span_count && !failed; i++) {
+        const PackSpan *span = &input[i];
+        const unsigned char *bounds = span->offsets.buf, *values = span->ids.buf;
+        uint32_t start = read_u32(bounds, span->first);
+        for (Py_ssize_t j = span->first; j < span->end; j++) {
+            uint32_t end = read_u32(bounds, j + 1);
+            if (end < start || end > (size_t)span->ids.len / sizeof(int32_t)) {
+                failed = 1;
+                break;
+            }
+            if (end > start) {
+                if (seen == count) {
+                    failed = 1;
+                    break;
+                }
+                uint32_t size = end - start;
+                int32_t length = size > (uint32_t)capacity ? capacity : (int32_t)size;
+                documents[seen] = (PackDocument){values + (size_t)start * sizeof(int32_t), length, seen, 0};
+                tokens += length;
+                seen++;
+            }
+            start = end;
+        }
+    }
+    if (!failed && seen == count && tokens <= INT32_MAX)
+        bin_count = assign_bins(documents, bins, active, count, capacity);
+    Py_END_ALLOW_THREADS
+    if (!bin_count) {
+        PyErr_SetString(PyExc_ValueError, "BFD received inconsistent document counts or offsets");
+        goto done;
+    }
+
+    Py_ssize_t offset_bytes = ((Py_ssize_t)bin_count + 1) * sizeof(int32_t);
+    offsets = PyBytes_FromStringAndSize(NULL, offset_bytes);
+    length_offsets = PyBytes_FromStringAndSize(NULL, offset_bytes);
+    ids = PyBytes_FromStringAndSize(NULL, tokens * sizeof(int32_t));
+    lengths = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)count * sizeof(int32_t));
+    if (!offsets || !length_offsets || !ids || !lengths)
+        goto done;
+
+    int32_t *token_offsets = (int32_t *)PyBytes_AS_STRING(offsets);
+    int32_t *seq_offsets = (int32_t *)PyBytes_AS_STRING(length_offsets);
+    int32_t *token_values = (int32_t *)PyBytes_AS_STRING(ids);
+    int32_t *seq_values = (int32_t *)PyBytes_AS_STRING(lengths);
+    Py_BEGIN_ALLOW_THREADS
+    token_offsets[0] = seq_offsets[0] = 0;
+    for (int32_t i = 0; i < bin_count; i++) {
+        token_offsets[i + 1] = token_offsets[i] + bins[i].tokens;
+        seq_offsets[i + 1] = seq_offsets[i] + bins[i].documents;
+        bins[i] = (PackBin){token_offsets[i], seq_offsets[i]};
+    }
+    for (int32_t i = 0; i < count; i++) {
+        const PackDocument *doc = &documents[i];
+        PackBin *bin = &bins[doc->bin];
+        memcpy(token_values + bin->tokens, doc->ids, (size_t)doc->length * sizeof(int32_t));
+        bin->tokens += doc->length;
+        seq_values[bin->documents++] = doc->length;
+    }
+    Py_END_ALLOW_THREADS
+    result = PyTuple_Pack(4, offsets, ids, length_offsets, lengths);
+
+done:
+    if (input) {
+        for (Py_ssize_t i = 0; i < span_count; i++) {
+            if (input[i].offsets.obj)
+                PyBuffer_Release(&input[i].offsets);
+            if (input[i].ids.obj)
+                PyBuffer_Release(&input[i].ids);
+        }
+    }
+    PyMem_Free(input);
+    PyMem_Free(documents);
+    PyMem_Free(bins);
+    PyMem_Free(active);
+    Py_XDECREF(offsets);
+    Py_XDECREF(ids);
+    Py_XDECREF(length_offsets);
+    Py_XDECREF(lengths);
+    return result;
+}
+
 static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *capsule, *texts;
     if (!PyArg_ParseTuple(args, "OO!", &capsule, &PyList_Type, &texts))
@@ -700,6 +887,7 @@ static PyMethodDef methods[] = {
     {"build", build, METH_VARARGS, NULL},
     {"encode", encode, METH_VARARGS, NULL},
     {"encode_flat", encode_flat, METH_VARARGS, NULL},
+    {"pack_bfd", pack_bfd, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 

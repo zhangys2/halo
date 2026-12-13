@@ -23,7 +23,7 @@ from tokenizers.processors import ByteLevel as ByteLevelProcessor
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
-from halo.data.preprocessed import native_packed_bpe, tokenization, unicode_classes
+from halo.data.preprocessed import inproc_tokenize, native_packed_bpe, tokenization, unicode_classes
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe, warm_packed_bpe
 from halo.data.preprocessed.prepare_dataset_tool import bake, warm_native_encoder
@@ -171,9 +171,9 @@ def test_native_unicode_table_falls_back_when_versions_differ(monkeypatch):
 
 def test_warm_packed_bpe_is_reused_once_and_matches_the_built_encoder(byte_bpe, tmp_path, monkeypatch):
     built = []
-    original = native_packed_bpe._build_encoder
+    original = native_packed_bpe._build_encoders
     monkeypatch.setattr(
-        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+        native_packed_bpe, "_build_encoders", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
     )
     warm_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1)
     assert len(built) == 1
@@ -188,9 +188,9 @@ def test_warm_packed_bpe_is_reused_once_and_matches_the_built_encoder(byte_bpe, 
 
 def test_warm_native_encoder_skips_a_config_off_the_packed_text_path(byte_bpe, tmp_path, monkeypatch):
     built = []
-    original = native_packed_bpe._build_encoder
+    original = native_packed_bpe._build_encoders
     monkeypatch.setattr(
-        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+        native_packed_bpe, "_build_encoders", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
     )
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     config = SimpleNamespace(mode="text", pack_sequences=False, tokenizer_backend="hf", num_proc=1)
@@ -252,6 +252,8 @@ def test_packed_bpe_preserves_special_token_splitting_after_retagging(byte_bpe, 
 
 @pytest.mark.parametrize(("append_eos", "strategy"), [(True, "bfd"), (False, "bfd_split"), (True, "wrapped")])
 def test_packed_bpe_map_matches_hf_and_packs_the_same_rows(byte_bpe, tmp_path, append_eos, strategy, monkeypatch):
+    # The forked map's own path; the in-process tokenizer has its own coverage (the parity set).
+    monkeypatch.setattr(inproc_tokenize, "supports_inproc_tokenization", lambda *args, **kwargs: False)
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 687
     dataset = Dataset.from_dict({"text": documents})
     config = PreprocessingConfig(
@@ -358,7 +360,7 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
         return byte_bpe(probe, add_special_tokens=False)["input_ids"], []
 
     texts = ["ABCDef", "🧭 e\u0301", "x<eos>y"]
-    monkeypatch.setattr(native_packed_bpe, "_build_encoder", lambda *_args: fail_after_probe)
+    monkeypatch.setattr(native_packed_bpe, "_build_encoders", lambda *_args: (fail_after_probe, None))
     expected = byte_bpe(texts, add_special_tokens=False)["input_ids"]
     with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
         assert native is not None

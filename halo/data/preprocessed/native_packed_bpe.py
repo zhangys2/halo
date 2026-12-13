@@ -260,7 +260,7 @@ def take_flat_encoder(tokenizer: PreTrainedTokenizerFast) -> _FlatEncode | None:
 def build_flat_encoder(tokenizer: PreTrainedTokenizerFast, *, scratch_dir: str) -> _FlatEncode | None:
     """Build and check a flat encoder now, for a bake that was not warmed; None when the contract does not hold."""
     try:
-        state = _supported_state(tokenizer, for_fork=False)
+        state = _supported_state(tokenizer)
         compiler = shutil.which("gcc")
         if state is None or compiler is None:
             return None

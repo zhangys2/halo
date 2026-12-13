@@ -66,7 +66,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # CPU-only row: organizers said on 2026-12-08 to leave this empty
-  minutes: 2        # the candidate took 16.5 seconds from launch to exit in the kit run, the base 54.8 seconds
+  minutes: 2        # the candidate took 13.5 seconds from launch to exit in the kit run, the base 52.8 seconds
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -78,27 +78,27 @@ run:
 result:
   metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
   unit: "rows/s"
-  baseline: 2223.2  # headline number WITHOUT your change (base commit, or the base model)
-  value: 14952.2    # the same WITH it
+  baseline: 2327.2  # headline number WITHOUT your change (base commit, or the base model)
+  value: 27586.2   # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: null
   conditions: >-
     reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU
     only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch
-    per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 6.7256
-    (+572.56%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 11.8541
+    (+1085.41%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
     as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches,
     whole_launch. Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample
-    54.8/16.5, 16.2. Seconds the head's median saves in the clock and from launch to exit: whole sample
-    38.3/38.3. The head's warm-up launch in the clock over its measured median: whole sample 0.97. CPU seconds
-    in the clock per pinned CPU and second, the median base/head: whole sample 0.81/0.46 by process tree,
-    0.81/0.46 by cgroup.
+    52.8/13.5, 13.2. Seconds the head's median saves in the clock and from launch to exit: whole sample
+    39.4/39.3. The head's warm-up launch in the clock over its measured median: whole sample 0.97. CPU seconds
+    in the clock per pinned CPU and second, the median base/head: whole sample 0.81/0.26 by process tree,
+    0.81/0.26 by cgroup.
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "whole sample", baseline: 2223.2, value: 14952.2}
+    - {label: "whole sample", baseline: 2327.2, value: 27586.2}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -189,17 +189,21 @@ notes: >-
   CPU-only measurement. result.json records gpu_name null. run.hardware is empty because the organizers'
   2026-12-08 FAQ says to leave it empty for a CPU-only row. run.gpus stays 1, as the README says for a
   data-processing row. The numbers come from the official reference kit (kit_modified false) run by the team
-  on one 16-CPU workstation in the pinned image. The third repeat was slower on both sides (head rows/s about
-  15 percent, base about 4 percent); the cause was not identified and the result is the median. The native
+  on one 16-CPU workstation in the pinned image. The repeats spread about 3.6 percent on the base and 2.9 percent on the head; the
+  result is the median. The native
   path needs gcc in the image (gcc 13.3 is in the pinned image) and falls back to the Hugging Face tokenizer
   otherwise. The code is shared with this team's opt-mistral submission. final_review is false.
 limitations: >-
   The change does not affect the training loop, so the 15 single-step-time points do not apply. Measured only
   on this data-processing row, not the tokenization row, other models, or a GPU training step. The organizers
-  rerun CPU rows on their own machines, so 14952.2 rows/s is not the judged number. Documents that contain a
+  rerun CPU rows on their own machines, so 27586.2 rows/s is not the judged number. Documents that contain a
   complete added-token literal (for example <think> or <tool_call>), and documents with a piece over 128
   bytes, take the Hugging Face path. A run with more than one worker and split_special_tokens on also stays on
-  Hugging Face for this tokenizer.
+  Hugging Face for this tokenizer when the in-process tokenizer does not run.
+  The in-process tokenizer and pack run only inside a single-process ephemeral
+  bake over an unindexed string column; a multi-rank launch, an indexed view, a
+  missing gcc or any encoder disagreement keeps the forked map and the cached
+  pack.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

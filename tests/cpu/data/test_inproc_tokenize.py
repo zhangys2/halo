@@ -1,5 +1,3 @@
-# byte_bpe is imported so pytest binds the fixture, then named again as each test's argument.
-# ruff: noqa: F811
 """The in-process packed-text path: the flat native encode, its rejection rows, and the scratch pack.
 
 Every case is a differential test against the paths it replaces: the forked map's processor, Hugging Face's own
@@ -24,11 +22,17 @@ from halo.data.preprocessed.inproc_tokenize import (
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import bake, warm_native_encoder
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from tests.cpu.data.test_native_packed_bpe import (  # noqa: F401 - the fixture is the argument
-    _DOCUMENTS,
-    _o200k_tokenizer,
-    byte_bpe,
-)
+from tests.cpu.data import test_native_packed_bpe as packed
+from tests.cpu.data.test_native_packed_bpe import _o200k_tokenizer
+
+
+@pytest.fixture
+def byte_bpe():
+    """The packed-BPE fixture the native parity tests build: a small byte-level BPE with added tokens."""
+    return packed.byte_bpe.__wrapped__()
+
+
+_DOCUMENTS = packed._DOCUMENTS
 
 
 def _is_text(text: object) -> bool:
@@ -59,10 +63,11 @@ def _expected(documents: list, tokenizer, *, append_eos: bool) -> tuple[list[lis
     return ids, masks
 
 
-def _kept(ids: list[list[int]], masks: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
-    """The rows tokenize_dataset keeps: a ``[0]`` attention mask is the rejection row, and the bake drops it."""
-    kept = [(row, mask) for row, mask in zip(ids, masks, strict=True) if mask[0] != 0]
-    return [row for row, _mask in kept], [mask for _row, mask in kept]
+def _kept(documents: list, tokenizer, *, append_eos: bool) -> tuple[list[list[int]], list[list[int]]]:
+    """``(ids, masks)`` of the rows the bake keeps: the rejection rows are dropped by the reject filter."""
+    ids, masks = _expected(documents, tokenizer, append_eos=append_eos)
+    pairs = [(row, mask) for text, row, mask in zip(documents, ids, masks, strict=True) if _is_text(text)]
+    return [row for row, _mask in pairs], [mask for _row, mask in pairs]
 
 
 def _config(**overrides) -> PreprocessingConfig:
@@ -154,14 +159,15 @@ def test_inproc_tokenize_matches_the_forked_map(byte_bpe, tmp_path, num_proc, ap
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 24
     dataset = Dataset.from_dict({"text": documents})
     config = _config(num_proc=num_proc, append_eos=append_eos)
-    ids, masks = _kept(*_expected(documents, byte_bpe, append_eos=append_eos))
+    ids, masks = _kept(documents, byte_bpe, append_eos=append_eos)
     with scratch_dataset_maps(str(tmp_path / "bake")):
         assert dataset_map_scratch_active()
         warm_native_encoder(byte_bpe, config)
         tokenized = tokenize_dataset(dataset, byte_bpe, config)
     assert tokenized[:] == {"input_ids": ids, "attention_mask": masks}
-    assert tokenized.features["input_ids"].feature.dtype == "int32"
-    assert tokenized.features["attention_mask"].feature.dtype == "int64"
+    schema = tokenized.data.schema
+    assert schema.field("input_ids").type == pa.list_(pa.int32())
+    assert schema.field("attention_mask").type == pa.list_(pa.int64())
 
 
 @pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
@@ -169,7 +175,7 @@ def test_inproc_pack_matches_the_cached_pack(byte_bpe, tmp_path, strategy):
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 24
     dataset = Dataset.from_dict({"text": documents})
     config = _config(packing_strategy=strategy)
-    ids, _masks = _kept(*_expected(documents, byte_bpe, append_eos=True))
+    ids, _masks = _kept(documents, byte_bpe, append_eos=True)
     oracle = Dataset(pa.table({"input_ids": pa.array(ids, pa.list_(pa.int32()))}))
     with scratch_dataset_maps(str(tmp_path / f"bake-{strategy}")):
         warm_native_encoder(byte_bpe, config)
@@ -193,7 +199,7 @@ def test_inproc_tokenize_falls_back_to_the_map_without_a_compiler(byte_bpe, tmp_
     documents = ["abc aaaaa", "12", "😀 e\u0301 42", None, ""]
     dataset = Dataset.from_dict({"text": documents})
     config = _config()
-    ids, masks = _kept(*_expected(documents, byte_bpe, append_eos=True))
+    ids, masks = _kept(documents, byte_bpe, append_eos=True)
     with scratch_dataset_maps(str(tmp_path / "bake")):
         warm_native_encoder(byte_bpe, config)
         assert tokenize_packed_text_inproc(dataset, byte_bpe, config, "train", scratch_dir=str(tmp_path)) is None
@@ -205,7 +211,7 @@ def test_inproc_tokenize_keeps_hugging_face_for_a_declined_row(byte_bpe, tmp_pat
     documents = ["abc aaaaa", "a" * 4097, "12"]
     dataset = Dataset.from_dict({"text": documents})
     config = _config()
-    ids, masks = _expected(documents, byte_bpe, append_eos=True)
+    ids, masks = _kept(documents, byte_bpe, append_eos=True)
     with scratch_dataset_maps(str(tmp_path / "bake")):
         warm_native_encoder(byte_bpe, config)
         tokenized = tokenize_dataset(dataset, byte_bpe, config)
@@ -218,7 +224,7 @@ def test_bake_writes_the_same_rows_with_the_in_process_path(byte_bpe, tmp_path):
     documents = list(_DOCUMENTS) + ["abc aaaaa 12", None, "a bC [TAG]"] * 12
     dataset = Dataset.from_dict({"text": documents})
     config = _config(num_proc=4)
-    ids, _masks = _kept(*_expected(documents, byte_bpe, append_eos=True))
+    ids, _masks = _kept(documents, byte_bpe, append_eos=True)
     oracle = Dataset(pa.table({"input_ids": pa.array(ids, pa.list_(pa.int32()))}))
     with scratch_dataset_maps(str(tmp_path / "oracle-bake")):
         expected = coordinated_pack(oracle, seq_length=64, strategy="bfd", split="oracle", num_proc=1)

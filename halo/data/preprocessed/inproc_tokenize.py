@@ -114,43 +114,34 @@ def _encode_batch(
     start: int,
     count: int,
     eos_id: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``(offsets, values, rejection token offsets)`` for ``count`` rows starting at ``start``."""
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """``(offsets, values, rejected rows)`` for ``count`` rows at ``start``: each row's ids, or the rejection row."""
     offsets, ids, declined = flat(array, start, count, eos_id)
     bounds = np.frombuffer(offsets, dtype=np.int32)
     values = np.frombuffer(ids, dtype=np.int32)
     counts = np.diff(bounds)
     keep = counts > 0
     if not declined and keep.all():
-        return bounds, values, np.zeros(0, dtype=np.int32)
+        return bounds, values, []
     # Rare: a row Hugging Face must encode (a lone surrogate, an added token, an over-long piece) or a row with no
-    # ids at all. Rebuild this batch row by row so the insertion cannot shift any other row's ids. A row with no ids
-    # takes the map's ``[0]`` / ``[0]`` rejection row; ``reject_at`` is that row's token offset so the mask stays 0.
+    # ids at all. Rebuild this batch row by row so the insertion cannot shift any other row's ids.
     rows: list[np.ndarray] = []
-    reject_at: list[int] = []
-    cursor = 0
-    declined_rows = set(declined)
+    rejected: list[int] = []
     for row in range(count):
-        if row in declined_rows:
+        if row in declined:
             text = array[start + row].as_py()
             encoded = list(native._encode_hf(tokenizer, [text])[0])
             if eos_id >= 0:
                 encoded.append(eos_id)
-            if encoded:
-                rows.append(np.asarray(encoded, dtype=np.int32))
-            else:
-                rows.append(_REJECTION_IDS)
-                reject_at.append(cursor)
+            rows.append(np.asarray(encoded or [0], dtype=np.int32))
         elif counts[row]:
             rows.append(values[bounds[row] : bounds[row + 1]])
         else:
             rows.append(_REJECTION_IDS)
-            reject_at.append(cursor)
-        cursor += len(rows[-1])
+            rejected.append(row)
     rebuilt_offsets = np.zeros(len(rows) + 1, dtype=np.int32)
     np.cumsum([len(row) for row in rows], out=rebuilt_offsets[1:])
-    rebuilt_values = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int32)
-    return rebuilt_offsets, rebuilt_values, np.asarray(reject_at, dtype=np.int32)
+    return rebuilt_offsets, np.concatenate(rows) if rows else np.zeros(0, dtype=np.int32), rejected
 
 
 def tokenize_packed_text_inproc(
@@ -194,13 +185,13 @@ def tokenize_packed_text_inproc(
     values_parts: list[np.ndarray] = []
     rejected: list[int] = []
     running = 0
-    for bounds, values, reject_at in parts:
+    for bounds, values, rejected_rows in parts:
         offset_parts.append(bounds[:-1] + running)
         values_parts.append(values)
-        if len(values) == 0 or bounds[-1] != len(values):
+        if bounds[-1] != len(values):
             raise ValueError(f"Flat tokenization of '{split_name}' returned inconsistent ids for a batch")
-        if len(reject_at):
-            rejected.extend((reject_at + running).tolist())
+        if rejected_rows:
+            rejected.extend((bounds[:-1][np.asarray(rejected_rows)] + running).tolist())
         running += int(bounds[-1])
     offsets = np.concatenate(offset_parts + [np.array([running], dtype=np.int32)]).astype(np.int32, copy=False)
     values = np.concatenate(values_parts) if values_parts else np.zeros(0, dtype=np.int32)

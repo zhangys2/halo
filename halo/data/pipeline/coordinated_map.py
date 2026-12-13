@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -10,6 +11,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -331,6 +333,11 @@ def coordinated_dataset_operation(
     return result
 
 
+def dataset_map_scratch_active() -> bool:
+    """Whether this process is inside :func:`scratch_dataset_maps`: one process baking data no later run re-reads."""
+    return _scratch_cache_dir is not None
+
+
 @contextlib.contextmanager
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
@@ -430,6 +437,42 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
+def _pack_in_scratch(documents: Dataset, seq_length: int, strategy: str, split: str, num_proc: int) -> Dataset:
+    """TRL's pack over the in-memory Arrow table, batch by batch as its map runs it, on a thread pool: the same
+    batches, bins and tie-break, without a cache file or a ``Dataset`` object per batch. Only inside the ephemeral
+    bake, whose pack is read once and dropped; other callers keep the cached path, which their later runs reuse."""
+    table = documents.data.table
+    if not table.num_rows:
+        raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+    packer = _TRL_PACKERS[strategy]
+    starts = list(range(0, table.num_rows, _PACK_BATCH_ROWS))
+    work = functools.partial(packer, seq_length=seq_length)
+    if len(starts) == 1:
+        parts = [packer(table, seq_length)]
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, min(num_proc, len(starts)))) as pool:
+            parts = list(pool.map(work, [table.slice(start, _PACK_BATCH_ROWS) for start in starts]))
+    packed_table = pa.concat_tables(parts)
+    fingerprint = (
+        hashlib.md5(
+            f"{documents._fingerprint}|pack|{strategy}|{seq_length}|{split}|{packed_table.num_rows}".encode()
+        ).hexdigest()
+        if documents._fingerprint
+        else None
+    )
+    packed = Dataset(packed_table, fingerprint=fingerprint) if fingerprint else Dataset(packed_table)
+    source_format = documents.format
+    if source_format["type"] is None:
+        return packed
+    added = [name for name in packed.column_names if name not in documents.column_names]
+    return packed.with_format(
+        source_format["type"],
+        columns=source_format["columns"] + added,
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -444,6 +487,13 @@ def coordinated_pack(
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
+    # A cache-backed dataset reads back as memory-mapped Arrow, which its own pack path already slices cheaply; only a
+    # result this process built in memory (no cache file) wants the table path.
+    if _scratch_cache_dir is not None and documents._indices is None and not documents.cache_files:
+        logger.info(f"[{operation_name}] Main (rank {get_global_rank()})...")
+        packed = _pack_in_scratch(documents, seq_length, strategy, split, num_proc)
+        logger.info(f"[{operation_name}] Main (rank {get_global_rank()}) completed")
+        return packed
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)

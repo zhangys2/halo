@@ -32,6 +32,7 @@ from halo.data.pipeline.coordinated_map import (
 from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.inproc_tokenize import tokenize_packed_text_inproc
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -280,6 +281,29 @@ def tokenize_dataset(
         and isinstance(tokenizer, PreTrainedTokenizerFast)
         and config.text_field in dataset.column_names
     )
+    if batched_packed_text:
+        inproc = tokenize_packed_text_inproc(dataset, tokenizer, config, split_name, scratch_dir=ensure_cache_dir())
+        if inproc is not None:
+            rows, rejected = inproc
+            if rejected:
+                rows = _drop_rejected_rows(
+                    rows,
+                    config,
+                    split_name,
+                    stage="tokenization",
+                    cause=(
+                        "a wrong field name (check conversation_field / text_field) or an "
+                        "assistant_message_template that does not match the rendered assistant turn"
+                    ),
+                    context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+                    packed_text_masks=True,
+                )
+            else:
+                # Its own scan counted the rejection rows: none, so no row of the split can be dropped.
+                report_rejected_rows(len(dataset), len(rows), f"tokenization of '{split_name}'")
+            rows = _bake_labels(rows, tokenizer, config, split_name, eos_token_ids)
+            _reject_fully_masked_labels(rows, split_name)
+            return rows
     native_context = contextlib.nullcontext(None)
     if batched_packed_text:
         native_context = prepare_packed_bpe(

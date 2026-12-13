@@ -72,6 +72,11 @@ _VLM_ROW_DATA_ERRORS = (
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
 
+_TEXT_REJECTION_CAUSE = (
+    "a wrong field name (check conversation_field / text_field) or an "
+    "assistant_message_template that does not match the rendered assistant turn"
+)
+
 
 def _completion_only_labels(
     input_ids: list[int],
@@ -115,14 +120,38 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def report_bake_rejections(
+    original_len: int,
+    filtered_len: int,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    stage: str = "tokenization",
+    cause: str = _TEXT_REJECTION_CAUSE,
+    context: str | None = None,
+) -> None:
+    """Refuse a split whose tokenization rejected every document, and report other rejections."""
+    if original_len > 0 and filtered_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during {stage} "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+    report_rejected_rows(
+        original_len,
+        filtered_len,
+        context or f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+    )
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
     split_name: str,
     *,
-    stage: str,
-    cause: str,
-    context: str,
+    stage: str = "tokenization",
+    cause: str = _TEXT_REJECTION_CAUSE,
+    context: str | None = None,
     packed_text_masks: bool = False,
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
@@ -141,16 +170,7 @@ def _drop_rejected_rows(
             desc=f"filtering {split_name}",
             num_proc=resolve_map_num_proc(config.num_proc),
         )
-    filtered_len = len(tokenized)
-
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during {stage} "
-            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
-            f"Inspect one raw example against the config."
-        )
-
-    report_rejected_rows(original_len, filtered_len, context)
+    report_bake_rejections(original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context)
     return tokenized
 
 
@@ -290,12 +310,6 @@ def tokenize_dataset(
                     rows,
                     config,
                     split_name,
-                    stage="tokenization",
-                    cause=(
-                        "a wrong field name (check conversation_field / text_field) or an "
-                        "assistant_message_template that does not match the rendered assistant turn"
-                    ),
-                    context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
                     packed_text_masks=True,
                 )
             else:
@@ -336,12 +350,6 @@ def tokenize_dataset(
         tokenized,
         config,
         split_name,
-        stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
         packed_text_masks=batched_packed_text,
     )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)

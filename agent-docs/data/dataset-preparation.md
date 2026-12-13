@@ -84,6 +84,11 @@ If setup fails or the tokenizer differs, the bake uses Hugging Face. Rows with a
 added-token match or a piece that exceeds the native merge limit also use Hugging Face. EOS, masks and packing
 follow the same rules on both paths.
 
+A local Parquet packed-text bake with `bfd` and no held-out split can stream record batches into
+the native encoder and pack each group of retained documents directly into ordered Arrow rows.
+Its pack groups still follow TRL's 1,000-row boundaries after rejection. Unsupported sources
+and tokenizers use the regular dataset loader and packer.
+
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first

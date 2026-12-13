@@ -5,6 +5,7 @@ import threading
 import uuid
 from _thread import LockType
 from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
 
 import numpy as np
 import pyarrow as pa
@@ -12,6 +13,7 @@ from datasets import Dataset
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import is_single_process_scratch_map, resolve_map_num_proc
+from halo.data.preprocessed import native_packed_bpe as native
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import FlatWorker, encode_packed_bpe, take_flat_encoder
 from halo.runtime.ranks import get_global_rank
@@ -19,6 +21,90 @@ from halo.runtime.ranks import get_global_rank
 logger = logging.getLogger(__name__)
 
 _BATCH_ROWS = 512
+
+# The ids of a rejected row, as the map emits it: ``[0]``, dropped again by the reject filter.
+_REJECTION_IDS = np.zeros(1, dtype=np.int32)
+
+
+def build_verified_flat_encoder(tokenizer: PreTrainedTokenizerFast, module: ModuleType) -> FlatWorker | None:
+    """Bind and probe the already compiled flat encoder, or decline unsupported or disagreeing tokenizers.
+
+    Gemma's flat workers are per-thread (each owns its memo/scratch), so the returned callable dispatches to a
+    thread-local worker created from the compiled factory. The probe is Gemma's SentencePiece probe, the only
+    profile with a flat encoder, verified exactly as :func:`native_packed_bpe._build_native` verifies it.
+    """
+    factory = native.build_compiled_flat_encoder(tokenizer, module)
+    if factory is None:
+        return None
+    probe = [*native._PROBE, *native._SENTENCEPIECE_PROBE]
+    try:
+        native._verify_flat_probe(factory, probe, native._encode_hf(tokenizer, probe))
+    except Exception as exc:
+        logger.warning("The flat native BPE failed its startup probe (%s); using the regular bake", exc)
+        return None
+    local = threading.local()
+
+    def flat(array: pa.Array, start: int, count: int, eos_id: int) -> tuple[bytes, bytes, list[int]]:
+        if not hasattr(local, "worker"):
+            local.worker = factory()
+        return local.worker(array, start, count, eos_id)
+
+    return flat
+
+
+def encode_text_batch(
+    flat: FlatWorker,
+    tokenizer: PreTrainedTokenizerFast,
+    array: pa.Array,
+    start: int,
+    count: int,
+    eos_id: int,
+    *,
+    preserve_rejections: bool = True,
+    hf_lock: LockType | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Return flat ids, offsets and rejected row indices; rejected ids are ``[0]`` or empty as requested."""
+    offsets, ids, declined = flat(array, start, count, eos_id)
+    bounds = np.frombuffer(offsets, dtype=np.int32)
+    values = np.frombuffer(ids, dtype=np.int32)
+    counts = np.diff(bounds)
+    if not declined:
+        if not preserve_rejections:
+            return bounds, values, np.flatnonzero(counts == 0).tolist()
+        if counts.all():
+            return bounds, values, []
+    # Rare: a row Hugging Face must encode (an added token, an over-long piece) or a row with no ids at all.
+    # Rebuild this batch row by row so the insertion cannot shift any other row's ids.
+    if declined:
+        texts = [array[start + row].as_py() for row in declined]
+        if hf_lock is not None:
+            with hf_lock:
+                encoded_rows = encode_packed_bpe(texts, tokenizer=tokenizer)
+        else:
+            encoded_rows = encode_packed_bpe(texts, tokenizer=tokenizer)
+        fallback = dict(zip(declined, encoded_rows, strict=True))
+    else:
+        fallback = {}
+    rows: list[np.ndarray] = []
+    rejected: list[int] = []
+    for row in range(count):
+        if row in fallback:
+            encoded = list(fallback[row])
+            if eos_id >= 0:
+                encoded.append(eos_id)
+            if encoded:
+                rows.append(np.asarray(encoded, dtype=np.int32))
+                continue
+        elif counts[row]:
+            rows.append(values[bounds[row] : bounds[row + 1]])
+            continue
+        rows.append(_REJECTION_IDS if preserve_rejections else _REJECTION_IDS[:0])
+        rejected.append(row)
+    if sum(len(row) for row in rows) > np.iinfo(np.int32).max:
+        raise OverflowError("Flat tokenization batch exceeds Arrow list offsets")
+    rebuilt_offsets = np.zeros(len(rows) + 1, dtype=np.int32)
+    np.cumsum([len(row) for row in rows], out=rebuilt_offsets[1:])
+    return rebuilt_offsets, np.concatenate(rows) if rows else np.zeros(0, dtype=np.int32), rejected
 
 
 def _encode_batch(
@@ -30,29 +116,12 @@ def _encode_batch(
     count: int,
     eos_id: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    offsets, ids, declined = flat(array, start, count, eos_id)
-    bounds = np.frombuffer(offsets, dtype=np.int32)
-    values = np.frombuffer(ids, dtype=np.int32)
-    if declined:
-        with hf_lock:
-            encoded = encode_packed_bpe([array[start + row].as_py() for row in declined], tokenizer=tokenizer)
-        if eos_id >= 0:
-            for row in encoded:
-                row.append(eos_id)
-        recovered = dict(zip(declined, encoded, strict=True))
-        rows = [
-            np.asarray(recovered[row], dtype=np.int32) if row in recovered else values[bounds[row] : bounds[row + 1]]
-            for row in range(count)
-        ]
-        lengths = [len(row) for row in rows if len(row)]
-        if sum(lengths) > np.iinfo(np.int32).max:
-            raise OverflowError("Flat tokenization batch exceeds Arrow list offsets")
-        bounds = np.empty(len(lengths) + 1, dtype=np.int32)
-        bounds[0] = 0
-        np.cumsum(lengths, out=bounds[1:])
-        return bounds, np.concatenate(rows)
-    keep = bounds[:-1] < bounds[1:]
-    if not keep.all():
+    bounds, values, rejected = encode_text_batch(
+        flat, tokenizer, array, start, count, eos_id, preserve_rejections=False, hf_lock=hf_lock
+    )
+    if rejected:
+        keep = np.ones(count, dtype=bool)
+        keep[rejected] = False
         bounds = bounds[np.append(keep, True)]
     return bounds, values
 

@@ -1,10 +1,12 @@
 """Packed SentencePiece parity for the in-process bake."""
 
+import logging
 import random
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, load_from_disk
 from tokenizers import AddedToken, Tokenizer
 from tokenizers.models import BPE
 from tokenizers.normalizers import Replace
@@ -16,6 +18,7 @@ from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset
 from halo.data.preprocessed import native_packed_bpe
 from halo.data.preprocessed.inproc_tokenize import try_tokenize_packed_text
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.preprocessed.tokenization import tokenize_dataset
 
 
@@ -54,6 +57,13 @@ def _config(num_proc, *, max_length=64, strategy="bfd"):
 
 def _pack(tokenized, config):
     return coordinated_pack(tokenized, config.max_length, strategy=config.packing_strategy, num_proc=config.num_proc)
+
+
+def _packed_model(tmp_path, tokenizer):
+    model = tmp_path / "model"
+    tokenizer.save_pretrained(model)
+    (model / "config.json").write_text('{"model_type":"qwen3"}')
+    return model
 
 
 @pytest.mark.parametrize("num_proc", [1, 4])
@@ -127,6 +137,76 @@ def test_inproc_declines_non_packed_and_multi_rank_requests(tmp_path, monkeypatc
         assert try_tokenize_packed_text(dataset, tokenizer, unpacked, "train", scratch_dir=str(tmp_path)) is None
         monkeypatch.setenv("WORLD_SIZE", "2")
         assert try_tokenize_packed_text(dataset, tokenizer, _config(1), "train", scratch_dir=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize(("num_proc", "has_compiler"), [(1, True), (4, True), (4, False), (-1, True)])
+def test_parquet_bake_keeps_bfd_groups_after_rejections(tmp_path, monkeypatch, caplog, num_proc, has_compiler):
+    tokenizer = _sentencepiece_tokenizer()
+    model = _packed_model(tmp_path, tokenizer)
+    if not has_compiler:
+        which = native_packed_bpe.shutil.which
+        monkeypatch.setattr(native_packed_bpe.shutil, "which", lambda name: None if name == "gcc" else which(name))
+    pattern = [
+        "aaaa",
+        "ab",
+        "a\u0301",
+        "é",
+        "\U0010ffff",
+        "a b aaa",
+        "<eos>",
+        "x<eos>y",
+        "x[ADDED]y",
+        "<unk>",
+        None,
+        "",
+    ]
+    documents = [None] + pattern * 180 + ["a" * 4000, "", "ab"] + pattern * 140
+    source = tmp_path / "docs.parquet"
+    pq.write_table(pa.table({"text": pa.array(documents, type=pa.large_string())}), source, row_group_size=257)
+    config = PreprocessingConfig(
+        model_name_or_path=str(model),
+        mode="text",
+        pack_sequences=True,
+        append_eos=True,
+        max_length=31,
+        packing_strategy="bfd",
+        num_proc=num_proc,
+    )
+    oracle = coordinated_pack(
+        tokenize_dataset(Dataset.from_dict({"text": documents}), tokenizer, _config(1, max_length=31)),
+        seq_length=31,
+        strategy="bfd",
+        split="oracle",
+        num_proc=1,
+    )
+    output = tmp_path / "packed"
+    with caplog.at_level(logging.INFO, logger="halo.data.preprocessed.packed_parquet"):
+        run_dataset_preparation(PrepareDatasetArguments(str(source), str(output)), config)
+    # The fused path must actually run when a compiler is present, not silently decline to the regular bake.
+    assert ("Using native BPE for packed text from Parquet" in caplog.text) is has_compiler
+    result = load_from_disk(output)["train"]
+    assert result.features == oracle.features
+    assert result[:] == oracle[:]
+
+
+def test_parquet_bake_does_not_publish_when_every_document_is_rejected(tmp_path):
+    tokenizer = _sentencepiece_tokenizer()
+    model = _packed_model(tmp_path, tokenizer)
+    source = tmp_path / "docs.parquet"
+    pq.write_table(pa.table({"text": pa.array([None, "", None], pa.string())}), source, row_group_size=2)
+    output = tmp_path / "packed"
+    config = PreprocessingConfig(
+        model_name_or_path=str(model),
+        mode="text",
+        pack_sequences=True,
+        append_eos=True,
+        max_length=31,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped during tokenization"):
+        run_dataset_preparation(PrepareDatasetArguments(str(source), str(output)), config)
+    assert not output.exists()
 
 
 if __name__ == "__main__":

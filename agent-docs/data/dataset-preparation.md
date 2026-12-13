@@ -96,6 +96,11 @@ buffers directly and keep private piece memos. The bake packs the resulting in-m
 1,000-document batches as TRL without writing intermediate map files. An unsupported split or a failed
 flat encoder uses the existing map path.
 
+A local Parquet packed-text bake with `bfd` and no held-out split can stream record batches into
+the native encoder and pack each group of retained documents directly into ordered Arrow rows.
+Its pack groups still follow TRL's 1,000-row boundaries after rejection. Unsupported sources
+and tokenizers use the regular dataset loader and packer.
+
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first

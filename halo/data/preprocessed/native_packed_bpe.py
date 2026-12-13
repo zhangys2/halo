@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from enum import IntEnum
 from pathlib import Path
+from types import ModuleType
 
 import multiprocess
 import pyarrow as pa
@@ -232,9 +233,8 @@ def _build_flat_worker(module, engine) -> FlatWorker:
     return functools.partial(_encode_flat, functools.partial(module.encode_flat, module.build_flat_worker(engine)))
 
 
-def _build_encoders(
-    compiler: str, state: dict, scratch_dir: str, profile: _Profile
-) -> tuple[_Encode, _FlatFactory | None]:
+def _load_module(compiler: str, scratch_dir: str) -> ModuleType:
+    """Compile the C source in a temp dir and load the extension module from it; the library is unlinked at exit."""
     name = "_halo_packed_bpe"
     with tempfile.TemporaryDirectory(prefix="halo-packed-bpe-", dir=scratch_dir) as directory:
         library = Path(directory) / f"{name}.so"
@@ -261,10 +261,47 @@ def _build_encoders(
             raise ImportError(f"Cannot load {name}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    return module
+
+
+def _bind_encoders(module: ModuleType, state: dict, profile: _Profile) -> tuple[_Encode, _FlatFactory | None]:
     classes = b"" if profile == _Profile.SENTENCEPIECE else _unicode_table(profile == _Profile.O200K)
     data = module.build(*_vocabulary_tables(state["model"], profile), classes, *_added_token_tables(state), profile)
     flat = functools.partial(_build_flat_worker, module, data) if profile == _Profile.SENTENCEPIECE else None
     return functools.partial(module.encode, data), flat
+
+
+def _build_encoders(
+    compiler: str, state: dict, scratch_dir: str, profile: _Profile
+) -> tuple[_Encode, _FlatFactory | None]:
+    return _bind_encoders(_load_module(compiler, scratch_dir), state, profile)
+
+
+def compile_packed_bpe(scratch_dir: str) -> ModuleType | None:
+    """Compile the native code independently of the tokenizer and input; return None if GCC is unavailable."""
+    try:
+        if compiler := shutil.which("gcc"):
+            return _load_module(compiler, scratch_dir)
+        logger.warning("Native packed-text BPE unavailable (gcc not found); using the regular bake")
+    except (OSError, subprocess.SubprocessError, ImportError) as exc:
+        logger.warning("Native packed-text BPE unavailable (%s); using the regular bake", exc)
+    return None
+
+
+def build_compiled_flat_encoder(tokenizer: PreTrainedTokenizerFast, module: ModuleType) -> _FlatFactory | None:
+    """Bind the supported live tokenizer to the compiled code, without making a fork-worker copy.
+
+    Gemma's flat encoder is a per-thread worker factory (the SentencePiece profile only), as
+    :func:`_build_encoders` returns it; callers create one worker per thread from the factory.
+    """
+    try:
+        if (supported := _supported_state(tokenizer, for_fork=False)) is not None:
+            state, profile = supported
+            _, flat = _bind_encoders(module, state, profile)
+            return flat
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        logger.warning("Flat packed-text BPE unavailable (%s); using the regular bake", exc)
+    return None
 
 
 def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:

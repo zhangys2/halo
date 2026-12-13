@@ -2,6 +2,7 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import functools
 import hashlib
 import logging
 import os
@@ -26,9 +27,10 @@ from halo.data.pipeline.coordinated_map import (
     resolve_map_num_proc,
     scratch_dataset_maps,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import warm_packed_bpe
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.packed_parquet import open_packed_parquet, pack_parquet
+from halo.data.preprocessed.preparation import preprocess_dataset, stamp_prepared_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -264,6 +266,21 @@ def bake_scratch_path(destination: str) -> str:
     return os.path.join(ensure_cache_dir(), f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
 
 
+def _log_bake(metadata: PreprocessedDatasetMetadata) -> None:
+    logger.info("=" * 60)
+    logger.info("Preprocessing Complete")
+    logger.info("=" * 60)
+    logger.info(f"Train examples: {metadata.total_train_examples}")
+    logger.info(f"Test examples: {metadata.total_test_examples}")
+    logger.info(f"Num shards: {metadata.num_shards}")
+    if metadata.is_vlm:
+        logger.info(f"VLM mode: {metadata.is_vlm}")
+        logger.info(f"Has pixel_values: {metadata.has_pixel_values}")
+    else:
+        logger.info(f"Packed: {metadata.packed}")
+    logger.info("=" * 60)
+
+
 def bake(
     dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
 ) -> None:
@@ -276,18 +293,7 @@ def bake(
             dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
         )["metadata"]
 
-    logger.info("=" * 60)
-    logger.info("Preprocessing Complete")
-    logger.info("=" * 60)
-    logger.info(f"Train examples: {metadata.total_train_examples}")
-    logger.info(f"Test examples: {metadata.total_test_examples}")
-    logger.info(f"Num shards: {metadata.num_shards}")
-    if config.is_vlm:
-        logger.info(f"VLM mode: {metadata.is_vlm}")
-        logger.info(f"Has pixel_values: {metadata.has_pixel_values}")
-    else:
-        logger.info(f"Packed: {metadata.packed}")
-    logger.info("=" * 60)
+    _log_bake(metadata)
 
 
 def warm_native_encoder(tokenizer_or_processor, config: PreprocessingConfig) -> None:
@@ -304,6 +310,31 @@ def warm_native_encoder(tokenizer_or_processor, config: PreprocessingConfig) -> 
             scratch_dir=ensure_cache_dir(),
             num_proc=resolve_map_num_proc(config.num_proc),
         )
+
+
+def _bake_input(args: PrepareDatasetArguments, config: PreprocessingConfig, staged: str, scratch: str) -> None:
+    tokenizer_or_processor = None
+    if (source := open_packed_parquet(args.input, config, args.test_size)) is not None:
+        with source:
+            rows, tokenizer_or_processor = pack_parquet(
+                source, config, functools.partial(load_tokenizer, config), ensure_cache_dir()
+            )
+        if rows is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+            result = stamp_prepared_dataset(
+                {"train": rows}, tokenizer_or_processor, tokenizer_or_processor, config, None, staged
+            )
+            _log_bake(result["metadata"])
+            return
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        dataset_future = pool.submit(load_input_dataset, args)
+        if tokenizer_or_processor is None:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+        warm_native_encoder(tokenizer_or_processor, config)
+        dataset = dataset_future.result()
+    require_declared_columns(dataset, config, args.input)
+    bake(dataset, tokenizer_or_processor, config, staged, scratch)
 
 
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
@@ -367,16 +398,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        # The input load is independent of the tokenizer and the encoder build, so it runs in a worker while the main
-        # thread loads the tokenizer and builds the encoder: downstream, both feed only the bake.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            dataset_future = pool.submit(load_input_dataset, args)
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            warm_native_encoder(tokenizer_or_processor, config)
-            dataset = dataset_future.result()
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            _bake_input(args, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

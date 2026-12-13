@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -430,17 +430,17 @@ def coordinated_map_and_filter(
 
 
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+    """Packed rows of each ``PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables([packer(rows[start : start + PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
 def _pack_in_scratch(documents: Dataset, seq_length: int, strategy: str, num_proc: int) -> Dataset:
     table = documents.data.table
     pack = functools.partial(_TRL_PACKERS[strategy], seq_length=seq_length)
-    batches = range(0, table.num_rows, _PACK_BATCH_ROWS)
-    slices = (table.slice(start, _PACK_BATCH_ROWS) for start in batches)
+    batches = range(0, table.num_rows, PACK_BATCH_ROWS)
+    slices = (table.slice(start, PACK_BATCH_ROWS) for start in batches)
     workers = max(1, min(num_proc, len(batches)))
     if workers == 1:
         parts = list(map(pack, slices))
@@ -474,7 +474,7 @@ def coordinated_pack(
         cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
         cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
         # Map workers split the input at any boundary, so hand them whole batches instead of documents.
-        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
         num_proc = max(1, min(num_proc, len(batch_starts)))
         pack = functools.partial(
             _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy

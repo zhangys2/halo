@@ -54,7 +54,7 @@ def main() -> None:
         raise SystemExit(f"Cut table holds {len(derived)} pairs, the vocabulary holds {len(held)}")
     logger.info("Vocabulary %d tokens; %d adjacent symbol pairs some token holds", len(vocab), len(held))
     with tempfile.TemporaryDirectory(prefix="halo-cut-rule-") as scratch:
-        candidate = native_packed_bpe._build_encoder(shutil.which("gcc"), state, scratch, profile)
+        candidate, _ = native_packed_bpe._build_encoders(shutil.which("gcc"), state, scratch, profile)
         texts = sorted(vocab)
         compared = declined_total = 0
         for start in range(0, len(texts), _BATCH):

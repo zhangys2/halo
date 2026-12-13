@@ -10,6 +10,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -34,7 +35,7 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +332,11 @@ def coordinated_dataset_operation(
     return result
 
 
+def is_single_process_scratch_map() -> bool:
+    """Whether cache-free Arrow operations can run without coordinating with other ranks."""
+    return _scratch_cache_dir is not None and launcher_global_world_size() == 1
+
+
 @contextlib.contextmanager
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
@@ -430,6 +436,20 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
+def _pack_in_scratch(documents: Dataset, seq_length: int, strategy: str, num_proc: int) -> Dataset:
+    table = documents.data.table
+    pack = functools.partial(_TRL_PACKERS[strategy], seq_length=seq_length)
+    batches = range(0, table.num_rows, _PACK_BATCH_ROWS)
+    slices = (table.slice(start, _PACK_BATCH_ROWS) for start in batches)
+    workers = max(1, min(num_proc, len(batches)))
+    if workers == 1:
+        parts = list(map(pack, slices))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parts = list(pool.map(pack, slices))
+    return Dataset(pa.concat_tables(parts), fingerprint=uuid.uuid4().hex)
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -444,28 +464,43 @@ def coordinated_pack(
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
-    # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
-    cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
-    cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
-
-    def pack_rows(**operation_kwargs) -> Dataset:
-        if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
-            raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+    if len(documents) and is_single_process_scratch_map() and documents._indices is None and not documents.cache_files:
+        rank = get_global_rank()
+        logger.info("[%s] Main (rank %d)...", operation_name, rank)
+        packed = _pack_in_scratch(documents, seq_length, strategy, num_proc)
+        logger.info("[%s] Main (rank %d) completed", operation_name, rank)
+    else:
+        # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
+        cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
+        cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+        # Map workers split the input at any boundary, so hand them whole batches instead of documents.
+        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+        num_proc = max(1, min(num_proc, len(batch_starts)))
+        pack = functools.partial(
+            _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
         )
+        if _maps_in_workers(num_proc):
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+        def pack_rows(**operation_kwargs) -> Dataset:
+            if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            return batch_starts.with_format("arrow").map(
+                pack,
+                batched=True,
+                batch_size=1,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
+            )
+
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

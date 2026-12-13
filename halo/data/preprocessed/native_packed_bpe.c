@@ -1,17 +1,20 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
     UPPER = 1, LOWER = 2, LETTER = 4, NUMBER = 8, SPACE = 16,
     NEWLINE = 32, ASCII_SPACE = 64, SLASH = 128,
     MAX_PIECE_BYTES = 128,
-    /* The SentencePiece piece memo's bounds, per process: each fork remembers its own pieces. */
+    /* The SentencePiece memo's bounds, per encoding worker. */
     MEMO_SLOTS = 1 << 20, MEMO_ENTRIES = 1 << 19, MEMO_KEY_BYTES = 1 << 22, MEMO_ID_SLOTS = 1 << 21
 };
 
 enum { TEKKEN, O200K, SENTENCEPIECE };
+
+typedef struct FlatWorker FlatWorker;
 
 typedef struct {
     uint32_t key_start, key_length, id_start, id_count;
@@ -27,11 +30,7 @@ typedef struct {
     uint64_t *cut_pairs;
     uint32_t *cut_table, cut_count;
     size_t cut_mask, cut_capacity;
-    MemoEntry *memo;
-    unsigned char *memo_keys;
-    uint32_t *memo_ids, *memo_table;
-    size_t memo_mask;
-    uint32_t memo_count, memo_keys_used, memo_ids_used;
+    FlatWorker *list_worker;
 } Bpe;
 
 typedef struct {
@@ -51,6 +50,24 @@ typedef struct {
     uint64_t *tree;
     size_t capacity;
 } MergeScratch;
+
+struct FlatWorker {
+    const Bpe *bpe;
+    PyObject *engine;
+    MemoEntry *memo;
+    unsigned char *memo_keys;
+    uint32_t *memo_ids, *memo_table;
+    size_t memo_mask;
+    uint32_t memo_count, memo_keys_used, memo_ids_used;
+    MergeScratch scratch;
+    int busy;
+};
+
+typedef struct {
+    uint32_t *ids;
+    size_t count, capacity;
+    int flat;
+} IdSink;
 
 static uint32_t read_u32(const unsigned char *buffer, size_t index) {
     uint32_t value;
@@ -99,16 +116,24 @@ static size_t table_capacity(size_t count) {
     return capacity;
 }
 
+static void free_worker(FlatWorker *worker) {
+    free(worker->memo);
+    free(worker->memo_keys);
+    free(worker->memo_ids);
+    free(worker->memo_table);
+    free(worker->scratch.tree);
+}
+
 static void free_bpe(Bpe *bpe) {
     Py_XDECREF(bpe->buffers);
     PyMem_Free(bpe->words);
     PyMem_Free(bpe->pairs);
     PyMem_Free(bpe->cut_pairs);
     PyMem_Free(bpe->cut_table);
-    PyMem_Free(bpe->memo);
-    PyMem_Free(bpe->memo_keys);
-    PyMem_Free(bpe->memo_ids);
-    PyMem_Free(bpe->memo_table);
+    if (bpe->list_worker) {
+        free_worker(bpe->list_worker);
+        free(bpe->list_worker);
+    }
     PyMem_Free(bpe);
 }
 
@@ -162,16 +187,36 @@ static int index_alphabet(Bpe *bpe) {
     return 0;
 }
 
-static size_t code_point_length(unsigned char first) {
+static size_t utf8_character_length(const unsigned char *text, const unsigned char *limit) {
+    unsigned char first = *text;
     if (first < 0x80)
         return 1;
-    if (first < 0xC0)
+    size_t width;
+    uint32_t point;
+    if (first >= 0xC2 && first <= 0xDF) {
+        width = 2;
+        point = first & 0x1F;
+    } else if (first >= 0xE0 && first <= 0xEF) {
+        width = 3;
+        point = first & 0x0F;
+    } else if (first >= 0xF0 && first <= 0xF4) {
+        width = 4;
+        point = first & 0x07;
+    } else {
         return 0;
-    if (first < 0xE0)
-        return 2;
-    if (first < 0xF0)
-        return 3;
-    return first < 0xF8 ? 4 : 0;
+    }
+    if ((size_t)(limit - text) < width)
+        return 0;
+    for (size_t index = 1; index < width; index++) {
+        unsigned char byte = text[index];
+        if ((byte & 0xC0) != 0x80)
+            return 0;
+        point = (point << 6) | (byte & 0x3F);
+    }
+    if ((width == 2 && point < 0x80) || (width == 3 && point < 0x800) ||
+        (width == 4 && point < 0x10000) || (point >= 0xD800 && point <= 0xDFFF) || point > 0x10FFFF)
+        return 0;
+    return width;
 }
 
 static size_t cut_slot(const Bpe *bpe, uint64_t key) {
@@ -386,37 +431,36 @@ static void set_merge_key(uint64_t *tree, size_t pos, uint64_t key) {
     }
 }
 
-/* The piece memo: piece bytes -> the token ids the merge produced, bounded per process.  Text repeats
+/* The piece memo: piece bytes -> the token ids the merge produced, bounded per worker. Text repeats
    pieces (words, short lines), so a repeated piece costs one hash probe instead of one merge. */
-static size_t memo_slot(const Bpe *bpe, const unsigned char *key, uint32_t length) {
-    size_t slot = word_hash(key, length) & bpe->memo_mask;
-    while (bpe->memo_table[slot]) {
-        const MemoEntry *entry = &bpe->memo[bpe->memo_table[slot] - 1];
-        if (entry->key_length == length && !memcmp(bpe->memo_keys + entry->key_start, key, length))
+static size_t memo_slot(const FlatWorker *worker, const unsigned char *key, uint32_t length) {
+    size_t slot = word_hash(key, length) & worker->memo_mask;
+    while (worker->memo_table[slot]) {
+        const MemoEntry *entry = &worker->memo[worker->memo_table[slot] - 1];
+        if (entry->key_length == length && !memcmp(worker->memo_keys + entry->key_start, key, length))
             break;
-        slot = (slot + 1) & bpe->memo_mask;
+        slot = (slot + 1) & worker->memo_mask;
     }
     return slot;
 }
 
-static int memo_alloc(Bpe *bpe) {
-    bpe->memo = PyMem_Malloc(MEMO_ENTRIES * sizeof(*bpe->memo));
-    bpe->memo_keys = PyMem_Malloc(MEMO_KEY_BYTES);
-    bpe->memo_ids = PyMem_Malloc(MEMO_ID_SLOTS * sizeof(*bpe->memo_ids));
-    bpe->memo_table = PyMem_Calloc(MEMO_SLOTS, sizeof(*bpe->memo_table));
-    if (!bpe->memo || !bpe->memo_keys || !bpe->memo_ids || !bpe->memo_table) {
-        PyMem_Free(bpe->memo);
-        PyMem_Free(bpe->memo_keys);
-        PyMem_Free(bpe->memo_ids);
-        PyMem_Free(bpe->memo_table);
-        bpe->memo = NULL;
-        bpe->memo_keys = NULL;
-        bpe->memo_ids = NULL;
-        bpe->memo_table = NULL;
-        PyErr_NoMemory();
+static int memo_alloc(FlatWorker *worker) {
+    worker->memo = malloc(MEMO_ENTRIES * sizeof(*worker->memo));
+    worker->memo_keys = malloc(MEMO_KEY_BYTES);
+    worker->memo_ids = malloc(MEMO_ID_SLOTS * sizeof(*worker->memo_ids));
+    worker->memo_table = calloc(MEMO_SLOTS, sizeof(*worker->memo_table));
+    if (!worker->memo || !worker->memo_keys || !worker->memo_ids || !worker->memo_table) {
+        free(worker->memo);
+        free(worker->memo_keys);
+        free(worker->memo_ids);
+        free(worker->memo_table);
+        worker->memo = NULL;
+        worker->memo_keys = NULL;
+        worker->memo_ids = NULL;
+        worker->memo_table = NULL;
         return -1;
     }
-    bpe->memo_mask = MEMO_SLOTS - 1;
+    worker->memo_mask = MEMO_SLOTS - 1;
     return 0;
 }
 
@@ -460,69 +504,107 @@ static int merge_piece(const Bpe *bpe, MergeNode *nodes, uint32_t count, uint32_
     return (int)index;
 }
 
-/* Encode one piece: a memo hit copies its ids, a miss merges the seeded symbols and remembers the piece. */
-static int emit_piece(Bpe *bpe, const unsigned char *start, const unsigned char *end, MergeNode *nodes,
-                      uint32_t count, uint32_t *ids, uint64_t *tree, PyObject *output) {
+static int sink_push(IdSink *sink, uint32_t id) {
+    if (sink->flat && id > INT32_MAX)
+        return 1;
+    if (sink->flat && sink->count >= INT32_MAX)
+        return 1;
+    if (sink->count == sink->capacity) {
+        size_t limit = SIZE_MAX / sizeof(*sink->ids);
+        if (limit > (size_t)PY_SSIZE_T_MAX / sizeof(*sink->ids))
+            limit = (size_t)PY_SSIZE_T_MAX / sizeof(*sink->ids);
+        if (sink->flat && limit > INT32_MAX)
+            limit = INT32_MAX;
+        if (sink->capacity >= limit)
+            return sink->flat ? 1 : -1;
+        size_t capacity = sink->capacity ? sink->capacity * 2 : 4096;
+        if (capacity < sink->capacity || capacity > limit)
+            capacity = limit;
+        uint32_t *ids = realloc(sink->ids, capacity * sizeof(*ids));
+        if (!ids)
+            return -1;
+        sink->ids = ids;
+        sink->capacity = capacity;
+    }
+    sink->ids[sink->count++] = id;
+    return 0;
+}
+
+static PyObject *sink_to_list(const IdSink *sink) {
+    PyObject *output = PyList_New((Py_ssize_t)sink->count);
+    if (!output)
+        return NULL;
+    for (size_t index = 0; index < sink->count; index++) {
+        PyObject *id = PyLong_FromUnsignedLong(sink->ids[index]);
+        if (!id) {
+            Py_DECREF(output);
+            return NULL;
+        }
+        PyList_SET_ITEM(output, (Py_ssize_t)index, id);
+    }
+    return output;
+}
+
+static int emit_piece(const Bpe *bpe, FlatWorker *worker, const unsigned char *start, const unsigned char *end,
+                      MergeNode *nodes, uint32_t count, uint32_t *ids, uint64_t *tree, IdSink *sink) {
     uint32_t length = (uint32_t)(end - start);
     if (!count)
         return 0;
-    size_t slot = memo_slot(bpe, start, length);
-    if (bpe->memo_table[slot]) {
-        const MemoEntry *entry = &bpe->memo[bpe->memo_table[slot] - 1];
-        for (uint32_t i = 0; i < entry->id_count; i++)
-            if (append_id(output, bpe->memo_ids[entry->id_start + i]) < 0)
-                return -1;
+    size_t slot = memo_slot(worker, start, length);
+    if (worker->memo_table[slot]) {
+        const MemoEntry *entry = &worker->memo[worker->memo_table[slot] - 1];
+        for (uint32_t i = 0; i < entry->id_count; i++) {
+            int status = sink_push(sink, worker->memo_ids[entry->id_start + i]);
+            if (status)
+                return status;
+        }
         return 0;
     }
     int produced = merge_piece(bpe, nodes, count, ids, tree);
     if (produced < 0)
         return -1;
-    for (int i = 0; i < produced; i++)
-        if (append_id(output, ids[i]) < 0)
-            return -1;
-    size_t key_room = bpe->memo_keys_used <= MEMO_KEY_BYTES ? MEMO_KEY_BYTES - bpe->memo_keys_used : 0;
-    size_t id_room = bpe->memo_ids_used <= MEMO_ID_SLOTS ? MEMO_ID_SLOTS - bpe->memo_ids_used : 0;
-    if (bpe->memo_count < MEMO_ENTRIES && (size_t)length <= key_room && (size_t)produced <= id_room) {
-        MemoEntry *entry = &bpe->memo[bpe->memo_count];
-        entry->key_start = bpe->memo_keys_used;
+    for (int i = 0; i < produced; i++) {
+        int status = sink_push(sink, ids[i]);
+        if (status)
+            return status;
+    }
+    size_t key_room = worker->memo_keys_used <= MEMO_KEY_BYTES ? MEMO_KEY_BYTES - worker->memo_keys_used : 0;
+    size_t id_room = worker->memo_ids_used <= MEMO_ID_SLOTS ? MEMO_ID_SLOTS - worker->memo_ids_used : 0;
+    if (worker->memo_count < MEMO_ENTRIES && (size_t)length <= key_room && (size_t)produced <= id_room) {
+        MemoEntry *entry = &worker->memo[worker->memo_count];
+        entry->key_start = worker->memo_keys_used;
         entry->key_length = length;
-        memcpy(bpe->memo_keys + bpe->memo_keys_used, start, length);
-        bpe->memo_keys_used += length;
-        entry->id_start = bpe->memo_ids_used;
+        memcpy(worker->memo_keys + worker->memo_keys_used, start, length);
+        worker->memo_keys_used += length;
+        entry->id_start = worker->memo_ids_used;
         entry->id_count = (uint32_t)produced;
-        memcpy(bpe->memo_ids + bpe->memo_ids_used, ids, (size_t)produced * sizeof(*ids));
-        bpe->memo_ids_used += (uint32_t)produced;
-        bpe->memo_table[slot] = ++bpe->memo_count;
+        memcpy(worker->memo_ids + worker->memo_ids_used, ids, (size_t)produced * sizeof(*ids));
+        worker->memo_ids_used += (uint32_t)produced;
+        worker->memo_table[slot] = ++worker->memo_count;
     }
     return 0;
 }
 
-static PyObject *encode_sentencepiece(Bpe *bpe, const unsigned char *text, size_t length,
-                                      MergeScratch *scratch) {
+static int encode_sentencepiece(const Bpe *bpe, FlatWorker *worker, const unsigned char *text, size_t length,
+                                IdSink *sink) {
     if (!length)
-        return PyList_New(0);
-    if (length >= UINT32_MAX ||
-        length > SIZE_MAX / (2 * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(MergeNode)))
-        Py_RETURN_NONE;
-    if (length > scratch->capacity) {
-        uint64_t *tree = PyMem_Realloc(scratch->tree,
-                                       length * (2 * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(MergeNode)));
+        return 0;
+    const size_t bytes_per_symbol = 2 * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(MergeNode);
+    if (length > INT32_MAX || length > SIZE_MAX / bytes_per_symbol)
+        return 1;
+    if (length > worker->scratch.capacity) {
+        uint64_t *tree = realloc(worker->scratch.tree, length * bytes_per_symbol);
         if (!tree)
-            return PyErr_NoMemory();
-        scratch->tree = tree;
-        scratch->capacity = length;
+            return -1;
+        worker->scratch.tree = tree;
+        worker->scratch.capacity = length;
     }
-    if (!bpe->memo_table && memo_alloc(bpe) < 0)
-        return NULL;
-    size_t capacity = scratch->capacity;
-    uint64_t *tree = scratch->tree;
+    if (!worker->memo_table && memo_alloc(worker) < 0)
+        return -1;
+    size_t capacity = worker->scratch.capacity;
+    uint64_t *tree = worker->scratch.tree;
     uint32_t *ids = (uint32_t *)(tree + 2 * capacity);
     MergeNode *nodes = (MergeNode *)(ids + capacity);
-    PyObject *output = PyList_New(0);
-    if (!output)
-        return NULL;
-    // Python's UTF-8 export is valid. ASCII space is replaced by ▁ before symbol lookup. A boundary with
-    // no table entry separates two pieces that no token can span, so cutting there is exact.
     const unsigned char *limit = text + length, *start = text;
     uint32_t count = 0, previous = UINT32_MAX;
     int previous_direct = 0;
@@ -533,18 +615,15 @@ static PyObject *encode_sentencepiece(Bpe *bpe, const unsigned char *text, size_
         unsigned char first = *cursor;
         if (first < 0x80) {
             id = bpe->ascii[first];
-            // A byte-fallback symbol is not a character token, so no token can be cut away from it.
             direct = id != bpe->bytes[first];
             cursor++;
         } else {
-            size_t width = code_point_length(first);
+            size_t width = utf8_character_length(cursor, limit);
             if (!width)
-                width = 1;
+                return 1;
             if ((id = word_at(bpe, cursor, width)) == UINT32_MAX) {
-                // All byte IDs were checked at build time, so HF's fused unknown path is unreachable.
                 for (const unsigned char *end = cursor + width; cursor < end; cursor++)
                     nodes[count++].id = bpe->bytes[*cursor];
-                // A byte run is never cut away from the symbol after it.
                 previous = UINT32_MAX;
                 previous_direct = 0;
                 continue;
@@ -554,8 +633,9 @@ static PyObject *encode_sentencepiece(Bpe *bpe, const unsigned char *text, size_
         }
         if (previous_direct && direct &&
             !bpe->cut_table[cut_slot(bpe, ((uint64_t)previous << 32) | id)]) {
-            if (emit_piece(bpe, start, symbol, nodes, count, ids, tree, output) < 0)
-                goto fail;
+            int status = emit_piece(bpe, worker, start, symbol, nodes, count, ids, tree, sink);
+            if (status)
+                return status;
             start = symbol;
             count = 0;
             previous = UINT32_MAX;
@@ -565,12 +645,7 @@ static PyObject *encode_sentencepiece(Bpe *bpe, const unsigned char *text, size_
         previous = id;
         previous_direct = direct;
     }
-    if (emit_piece(bpe, start, limit, nodes, count, ids, tree, output) < 0)
-        goto fail;
-    return output;
-fail:
-    Py_DECREF(output);
-    return NULL;
+    return emit_piece(bpe, worker, start, limit, nodes, count, ids, tree, sink);
 }
 
 static inline __attribute__((always_inline)) int read_character(const Bpe *bpe, const unsigned char *text,
@@ -768,7 +843,7 @@ static int contains_added_token(const Bpe *bpe, const unsigned char *text, const
     return 0;
 }
 
-static PyObject *encode_document(Bpe *bpe, PyObject *text_obj, MergeScratch *scratch) {
+static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj, FlatWorker *worker, IdSink *sink) {
     Py_ssize_t size;
     const unsigned char *text = (const unsigned char *)PyUnicode_AsUTF8AndSize(text_obj, &size);
     if (!text) {
@@ -780,8 +855,15 @@ static PyObject *encode_document(Bpe *bpe, PyObject *text_obj, MergeScratch *scr
     const unsigned char *limit = text + size;
     if (contains_added_token(bpe, text, limit))
         Py_RETURN_NONE;
-    if (bpe->profile == SENTENCEPIECE)
-        return encode_sentencepiece(bpe, text, (size_t)size, scratch);
+    if (bpe->profile == SENTENCEPIECE) {
+        sink->count = 0;
+        int status = encode_sentencepiece(bpe, worker, text, (size_t)size, sink);
+        if (status > 0)
+            Py_RETURN_NONE;
+        if (status < 0)
+            return PyErr_NoMemory();
+        return sink_to_list(sink);
+    }
     PyObject *output = PyList_New(0);
     if (output) {
         for (const unsigned char *start = text; start < limit;) {
@@ -805,6 +887,221 @@ static PyObject *encode_document(Bpe *bpe, PyObject *text_obj, MergeScratch *scr
     return output;
 }
 
+static void release_flat_worker(PyObject *capsule) {
+    FlatWorker *worker = PyCapsule_GetPointer(capsule, "_halo_packed_bpe_worker");
+    if (!worker) {
+        PyErr_Clear();
+        return;
+    }
+    Py_XDECREF(worker->engine);
+    free_worker(worker);
+    free(worker);
+}
+
+static PyObject *build_flat_worker(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *engine_capsule;
+    if (!PyArg_ParseTuple(args, "O", &engine_capsule))
+        return NULL;
+    const Bpe *bpe = PyCapsule_GetPointer(engine_capsule, "_halo_packed_bpe");
+    if (!bpe)
+        return NULL;
+    if (bpe->profile != SENTENCEPIECE)
+        return PyErr_Format(PyExc_ValueError, "Flat native encoding requires the SentencePiece profile");
+    FlatWorker *worker = calloc(1, sizeof(*worker));
+    if (!worker)
+        return PyErr_NoMemory();
+    worker->bpe = bpe;
+    worker->engine = Py_NewRef(engine_capsule);
+    PyObject *capsule = PyCapsule_New(worker, "_halo_packed_bpe_worker", release_flat_worker);
+    if (!capsule) {
+        Py_DECREF(worker->engine);
+        free_worker(worker);
+        free(worker);
+    }
+    return capsule;
+}
+
+static int64_t read_flat_offset(const unsigned char *offsets, size_t index, int wide) {
+    if (wide) {
+        int64_t value;
+        memcpy(&value, offsets + index * sizeof(value), sizeof(value));
+        return value;
+    }
+    int32_t value;
+    memcpy(&value, offsets + index * sizeof(value), sizeof(value));
+    return value;
+}
+
+static int encode_flat_row(const Bpe *bpe, FlatWorker *worker, const unsigned char *text, size_t length,
+                           IdSink *sink, int32_t eos_id) {
+    if (!length)
+        return 0;
+    const unsigned char *limit = text + length;
+    if (contains_added_token(bpe, text, limit))
+        return 1;
+    int status = encode_sentencepiece(bpe, worker, text, length, sink);
+    if (status)
+        return status;
+    return eos_id >= 0 ? sink_push(sink, (uint32_t)eos_id) : 0;
+}
+
+static void release_flat_buffers(Py_buffer *offsets, Py_buffer *values, Py_buffer *validity, int have_offsets,
+                                 int have_values, int have_validity) {
+    if (have_validity)
+        PyBuffer_Release(validity);
+    if (have_values)
+        PyBuffer_Release(values);
+    if (have_offsets)
+        PyBuffer_Release(offsets);
+}
+
+static PyObject *encode_flat(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *worker_capsule, *offsets_object, *values_object, *validity_object;
+    Py_ssize_t row_start, row_count;
+    int wide_offsets, eos_id;
+    if (!PyArg_ParseTuple(args, "OOOOnnpi", &worker_capsule, &offsets_object, &values_object, &validity_object,
+                          &row_start, &row_count, &wide_offsets, &eos_id))
+        return NULL;
+    FlatWorker *worker = PyCapsule_GetPointer(worker_capsule, "_halo_packed_bpe_worker");
+    if (!worker)
+        return NULL;
+    if (eos_id < -1)
+        return PyErr_Format(PyExc_ValueError, "eos_id must be -1 or a non-negative token id");
+
+    Py_buffer offsets = {0}, values = {0}, validity = {0};
+    int have_offsets = 0, have_values = 0, have_validity = 0;
+    if (PyObject_GetBuffer(offsets_object, &offsets, PyBUF_SIMPLE) < 0)
+        return NULL;
+    have_offsets = 1;
+    if (PyObject_GetBuffer(values_object, &values, PyBUF_SIMPLE) < 0)
+        goto fail_buffers;
+    have_values = 1;
+    if (validity_object != Py_None) {
+        if (PyObject_GetBuffer(validity_object, &validity, PyBUF_SIMPLE) < 0)
+            goto fail_buffers;
+        have_validity = 1;
+    }
+
+    if (row_start < 0 || row_count < 0 || row_start > PY_SSIZE_T_MAX - row_count ||
+        offsets.len < 0 || values.len < 0 || (have_validity && validity.len < 0))
+        goto invalid_buffers;
+    size_t first_row = (size_t)row_start;
+    size_t rows = (size_t)row_count;
+    size_t last_row = first_row + rows;
+    size_t offset_width = wide_offsets ? sizeof(int64_t) : sizeof(int32_t);
+    if (last_row == SIZE_MAX || last_row + 1 > (size_t)offsets.len / offset_width ||
+        !offsets.buf || (rows && values.len && !values.buf) ||
+        (have_validity && rows && ((last_row - 1) / 8 + 1 > (size_t)validity.len || !validity.buf)) ||
+        rows > SIZE_MAX / sizeof(int32_t) - 1 || rows + 1 > (size_t)PY_SSIZE_T_MAX / sizeof(int32_t) ||
+        rows > SIZE_MAX / sizeof(size_t))
+        goto invalid_buffers;
+
+    if (worker->busy) {
+        PyErr_SetString(PyExc_RuntimeError, "A flat BPE worker cannot encode overlapping buffers");
+        goto fail_buffers;
+    }
+    int32_t *bounds = calloc(rows + 1, sizeof(*bounds));
+    size_t *declined = rows ? malloc(rows * sizeof(*declined)) : NULL;
+    if (!bounds || (rows && !declined)) {
+        free(bounds);
+        free(declined);
+        release_flat_buffers(&offsets, &values, &validity, have_offsets, have_values, have_validity);
+        return PyErr_NoMemory();
+    }
+
+    IdSink sink = {.flat = 1};
+    size_t declined_count = 0;
+    int failure = 0;
+    const unsigned char *offset_data = offsets.buf;
+    const unsigned char *value_data = values.buf;
+    const unsigned char *validity_data = have_validity ? validity.buf : NULL;
+    worker->busy = 1;  // Only read or written with the GIL held.
+    Py_BEGIN_ALLOW_THREADS
+    for (size_t row = 0; row < rows; row++) {
+        size_t index = first_row + row;
+        int64_t start = read_flat_offset(offset_data, index, wide_offsets);
+        int64_t end = read_flat_offset(offset_data, index + 1, wide_offsets);
+        if (start < 0 || end < start || (uint64_t)end > (uint64_t)values.len) {
+            failure = 1;
+            break;
+        }
+        int present = !validity_data || ((validity_data[index >> 3] >> (index & 7)) & 1);
+        size_t saved_count = sink.count;
+        int status = present && end > start ?
+            encode_flat_row(worker->bpe, worker, value_data + (size_t)start, (size_t)(end - start), &sink, eos_id) : 0;
+        if (status < 0) {
+            failure = 2;
+            break;
+        }
+        if (status > 0) {
+            declined[declined_count++] = row;
+            sink.count = saved_count;
+        }
+        bounds[row + 1] = (int32_t)sink.count;
+    }
+    Py_END_ALLOW_THREADS
+    worker->busy = 0;
+    release_flat_buffers(&offsets, &values, &validity, have_offsets, have_values, have_validity);
+
+    if (failure) {
+        free(bounds);
+        free(declined);
+        free(sink.ids);
+        if (failure == 1)
+            return PyErr_Format(PyExc_ValueError, "Arrow string offsets are invalid for the values buffer");
+        return PyErr_NoMemory();
+    }
+
+    PyObject *declined_list = PyList_New((Py_ssize_t)declined_count);
+    if (!declined_list) {
+        free(bounds);
+        free(declined);
+        free(sink.ids);
+        return NULL;
+    }
+    for (size_t index = 0; index < declined_count; index++) {
+        PyObject *number = PyLong_FromSize_t(declined[index]);
+        if (!number) {
+            Py_DECREF(declined_list);
+            free(bounds);
+            free(declined);
+            free(sink.ids);
+            return NULL;
+        }
+        PyList_SET_ITEM(declined_list, (Py_ssize_t)index, number);
+    }
+    free(declined);
+    PyObject *offsets_bytes = PyBytes_FromStringAndSize((const char *)bounds,
+                                                         (Py_ssize_t)(rows + 1) * sizeof(*bounds));
+    PyObject *ids_bytes = PyBytes_FromStringAndSize((const char *)(sink.count ? sink.ids : (uint32_t *)""),
+                                                     (Py_ssize_t)sink.count * sizeof(*sink.ids));
+    free(bounds);
+    free(sink.ids);
+    if (!offsets_bytes || !ids_bytes) {
+        Py_XDECREF(offsets_bytes);
+        Py_XDECREF(ids_bytes);
+        Py_DECREF(declined_list);
+        return NULL;
+    }
+    PyObject *result = PyTuple_New(3);
+    if (!result) {
+        Py_DECREF(offsets_bytes);
+        Py_DECREF(ids_bytes);
+        Py_DECREF(declined_list);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(result, 0, offsets_bytes);
+    PyTuple_SET_ITEM(result, 1, ids_bytes);
+    PyTuple_SET_ITEM(result, 2, declined_list);
+    return result;
+
+invalid_buffers:
+    PyErr_SetString(PyExc_ValueError, "Invalid row range or Arrow string buffers");
+fail_buffers:
+    release_flat_buffers(&offsets, &values, &validity, have_offsets, have_values, have_validity);
+    return NULL;
+}
+
 static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *capsule, *texts;
     if (!PyArg_ParseTuple(args, "OO!", &capsule, &PyList_Type, &texts))
@@ -821,13 +1118,21 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
         Py_DECREF(output);
         return NULL;
     }
-    MergeScratch scratch = {0};
+    if (bpe->profile == SENTENCEPIECE && !bpe->list_worker) {
+        bpe->list_worker = calloc(1, sizeof(*bpe->list_worker));
+        if (!bpe->list_worker) {
+            Py_DECREF(output);
+            Py_DECREF(declined);
+            return PyErr_NoMemory();
+        }
+    }
+    IdSink sink = {0};
     for (Py_ssize_t i = 0; i < size; i++) {
         PyObject *text = PyList_GetItem(texts, i);
         if (!text)
             goto fail;
         Py_INCREF(text);
-        PyObject *ids = encode_document(bpe, text, &scratch);
+        PyObject *ids = encode_document(bpe, text, bpe->list_worker, &sink);
         Py_DECREF(text);
         if (ids == Py_None) {
             Py_DECREF(ids);
@@ -844,11 +1149,11 @@ static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
             goto fail;
         PyList_SET_ITEM(output, i, ids);
     }
-    PyMem_Free(scratch.tree);
+    free(sink.ids);
     return Py_BuildValue("NN", output, declined);
 
 fail:
-    PyMem_Free(scratch.tree);
+    free(sink.ids);
     Py_DECREF(output);
     Py_DECREF(declined);
     return NULL;
@@ -856,7 +1161,9 @@ fail:
 
 static PyMethodDef methods[] = {
     {"build", build, METH_VARARGS, NULL},
+    {"build_flat_worker", build_flat_worker, METH_VARARGS, NULL},
     {"encode", encode, METH_VARARGS, NULL},
+    {"encode_flat", encode_flat, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 

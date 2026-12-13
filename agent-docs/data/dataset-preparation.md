@@ -79,8 +79,8 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 
 Packed raw-text bakes with the `hf` backend can use native BPE for the Tekken and o200k byte-level rules and
 Gemma 4's SentencePiece profile. Halo selects the path from the live tokenizer's serialized settings and builds
-the encoder in run scratch with GCC before starting map workers. Fork workers inherit it and a private copy
-of the Hugging Face tokenizer.
+the encoder in run scratch with GCC while the input dataset loads. Fork workers inherit it and a private
+copy of the Hugging Face tokenizer.
 
 If setup fails or the tokenizer differs, the bake uses Hugging Face. Forked maps also use Hugging Face when the
 tokenizer both splits special tokens and defines ordinary added tokens. A complete added-token literal or a byte-level
@@ -90,6 +90,11 @@ adjacent symbols (`scripts/before_training/verify_gemma_cut_rule.py` derives tha
 spans a cut), merges each piece on its own and remembers the ids of the pieces it has already seen. All paths encode with
 `add_special_tokens=False`, so a BOS in a tokenizer's post-processing template does not enter the baked
 document. EOS appending, masks and packing follow the same rules on both paths.
+
+In a single-process SentencePiece bake over an unindexed Arrow string column, threads encode the Arrow
+buffers directly and keep private piece memos. The bake packs the resulting in-memory table in the same
+1,000-document batches as TRL without writing intermediate map files. An unsupported split or a failed
+flat encoder uses the existing map path.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

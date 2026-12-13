@@ -389,9 +389,9 @@ def test_native_unicode_classes_match_hf_across_all_code_points():
 
 def test_warm_packed_bpe_is_reused_once_and_matches_the_built_encoder(byte_bpe, tmp_path, monkeypatch):
     built = []
-    original = native_packed_bpe._build_encoder
+    original = native_packed_bpe._build_encoders
     monkeypatch.setattr(
-        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+        native_packed_bpe, "_build_encoders", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
     )
     warm_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1)
     assert len(built) == 1
@@ -406,9 +406,9 @@ def test_warm_packed_bpe_is_reused_once_and_matches_the_built_encoder(byte_bpe, 
 
 def test_warm_native_encoder_skips_a_config_off_the_packed_text_path(byte_bpe, tmp_path, monkeypatch):
     built = []
-    original = native_packed_bpe._build_encoder
+    original = native_packed_bpe._build_encoders
     monkeypatch.setattr(
-        native_packed_bpe, "_build_encoder", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
+        native_packed_bpe, "_build_encoders", lambda *args, **kwargs: built.append(1) or original(*args, **kwargs)
     )
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     config = SimpleNamespace(mode="text", pack_sequences=False, tokenizer_backend="hf", num_proc=1)
@@ -628,7 +628,7 @@ def test_packed_bpe_runtime_failure_keeps_hf_ids(byte_bpe, tmp_path, monkeypatch
         return byte_bpe(probe, add_special_tokens=False)["input_ids"], []
 
     texts = ["ABCDef", "🧭 e\u0301", "x<eos>y"]
-    monkeypatch.setattr(native_packed_bpe, "_build_encoder", lambda *_args: fail_after_probe)
+    monkeypatch.setattr(native_packed_bpe, "_build_encoders", lambda *_args: (fail_after_probe, None))
     expected = byte_bpe(texts, add_special_tokens=False)["input_ids"]
     with prepare_packed_bpe(byte_bpe, scratch_dir=str(tmp_path), num_proc=1) as native:
         assert native is not None

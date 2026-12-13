@@ -32,6 +32,7 @@ from halo.data.pipeline.coordinated_map import (
 from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.inproc_tokenize import try_tokenize_packed_text
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_packed_bpe import encode_packed_bpe, prepare_packed_bpe
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -55,6 +56,10 @@ logger = logging.getLogger(__name__)
 
 # Packed documents are untruncated before packing; bound the documents held by each worker's tokenizer.
 _PACKED_TEXT_BATCH_ROWS = 64
+_TOKENIZE_REJECTION_CAUSE = (
+    "a wrong field name (check conversation_field / text_field) or an "
+    "assistant_message_template that does not match the rendered assistant turn"
+)
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -114,6 +119,25 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def _report_bake_rejections(
+    original_len: int,
+    filtered_len: int,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    stage: str,
+    cause: str,
+    context: str,
+) -> None:
+    if original_len > 0 and filtered_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during {stage} "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+    report_rejected_rows(original_len, filtered_len, context)
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
@@ -140,16 +164,9 @@ def _drop_rejected_rows(
             desc=f"filtering {split_name}",
             num_proc=resolve_map_num_proc(config.num_proc),
         )
-    filtered_len = len(tokenized)
-
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during {stage} "
-            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
-            f"Inspect one raw example against the config."
-        )
-
-    report_rejected_rows(original_len, filtered_len, context)
+    _report_bake_rejections(
+        original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context
+    )
     return tokenized
 
 
@@ -280,11 +297,26 @@ def tokenize_dataset(
         and isinstance(tokenizer, PreTrainedTokenizerFast)
         and config.text_field in dataset.column_names
     )
+    rejection_context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     native_context = contextlib.nullcontext(None)
     if batched_packed_text:
+        scratch_dir = ensure_cache_dir()
+        if (
+            flat := try_tokenize_packed_text(dataset, tokenizer, config, split_name, scratch_dir=scratch_dir)
+        ) is not None:
+            _report_bake_rejections(
+                len(dataset),
+                len(flat),
+                config,
+                split_name,
+                stage="tokenization",
+                cause=_TOKENIZE_REJECTION_CAUSE,
+                context=rejection_context,
+            )
+            return flat
         native_context = prepare_packed_bpe(
             tokenizer,
-            scratch_dir=ensure_cache_dir(),
+            scratch_dir=scratch_dir,
             num_proc=resolve_map_num_proc(config.num_proc),
         )
         map_kwargs = {"batched": True, "batch_size": _PACKED_TEXT_BATCH_ROWS, "input_columns": [config.text_field]}
@@ -313,11 +345,8 @@ def tokenize_dataset(
         config,
         split_name,
         stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        cause=_TOKENIZE_REJECTION_CAUSE,
+        context=rejection_context,
         packed_text_masks=batched_packed_text,
     )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)

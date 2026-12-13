@@ -1,6 +1,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -459,6 +460,197 @@ static PyObject *encode_document(const Bpe *bpe, PyObject *text_obj) {
     return output;
 }
 
+/* A flat sink: the ids of every document in one int32 buffer, grown with libc so the encoding loop can run without
+   the GIL. Only the caller's own sink is written, so several threads may encode at once against one Bpe.
+   The piece walk is the same one encode_piece uses, so Tekken and o200k share it; split_end carries the dialect. */
+typedef struct {
+    int32_t *ids;
+    size_t count, capacity;
+    int failed;
+} IdSink;
+
+static int sink_push(IdSink *sink, uint32_t id) {
+    if (sink->failed)
+        return -1;
+    if (sink->count == sink->capacity) {
+        size_t capacity = sink->capacity ? sink->capacity * 2 : 4096;
+        int32_t *grown = realloc(sink->ids, capacity * sizeof(*grown));
+        if (!grown) {
+            sink->failed = 1;
+            return -1;
+        }
+        sink->ids = grown;
+        sink->capacity = capacity;
+    }
+    sink->ids[sink->count++] = (int32_t)id;
+    return 0;
+}
+
+static int encode_piece_sink(const Bpe *bpe, const unsigned char *text, size_t length, IdSink *sink) {
+    uint32_t id = word_at(bpe, text, length);
+    if (id != UINT32_MAX)
+        return sink_push(sink, id);
+    if (length > MAX_PIECE_BYTES)
+        return 1;
+    Symbol symbols[MAX_PIECE_BYTES];
+    for (size_t i = 0; i < length; i++)
+        symbols[i].id = bpe->bytes[text[i]];
+    for (size_t i = 0; i + 1 < length; i++)
+        symbols[i].rank = bpe->pairs[pair_slot(bpe, symbols[i].id, symbols[i + 1].id)];
+    size_t count = length;
+    while (count > 1) {
+        uint32_t best = UINT32_MAX;
+        size_t at = 0;
+        for (size_t i = 0; i + 1 < count; i++) {
+            uint32_t rank = symbols[i].rank;
+            if (rank && rank < best) {
+                best = rank;
+                at = i;
+            }
+        }
+        if (best == UINT32_MAX)
+            break;
+        symbols[at].id = read_u32(bpe->merges, (size_t)(best - 1) * 3 + 2);
+        count--;
+        memmove(symbols + at + 1, symbols + at + 2, (count - at - 1) * sizeof(*symbols));
+        if (at > 0)
+            symbols[at - 1].rank = bpe->pairs[pair_slot(bpe, symbols[at - 1].id, symbols[at].id)];
+        if (at + 1 < count)
+            symbols[at].rank = bpe->pairs[pair_slot(bpe, symbols[at].id, symbols[at + 1].id)];
+    }
+    for (size_t i = 0; i < count; i++)
+        if (sink_push(sink, symbols[i].id) < 0)
+            return -1;
+    return 0;
+}
+
+/* One row of the caller's buffer run: -1 declined, 0 nothing to encode (null or empty), 1 encoded. */
+static int encode_row_sink(const Bpe *bpe, const unsigned char *text, size_t length, IdSink *sink, int32_t eos_id) {
+    if (!text || !length)
+        return 0;
+    const unsigned char *limit = text + length;
+    if (contains_added_token(bpe, text, limit))
+        return -1;
+    for (const unsigned char *start = text; start < limit;) {
+        const unsigned char *end = split_end(bpe, start, limit);
+        if (!end)
+            return -1;
+        int status = encode_piece_sink(bpe, start, (size_t)(end - start), sink);
+        if (status < 0)
+            return -2;
+        if (status > 0)
+            return -1;
+        start = end;
+    }
+    if (eos_id >= 0 && sink_push(sink, (uint32_t)eos_id) < 0)
+        return -2;
+    return 1;
+}
+
+/* encode_flat(capsule, offsets_address, offsets_size, data_address, data_size, validity_address, validity_size,
+   row_start, row_count, wide_offsets, eos_id) -> (offsets bytes, ids bytes, declined indices): encodes a run of rows
+   of one Arrow string array straight from its buffers, with the GIL released, and returns raw int32 buffers plus the
+   rows it declined so the caller can take them to Hugging Face. */
+static PyObject *encode_flat(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *capsule;
+    unsigned long long offsets_address, data_address, validity_address;
+    Py_ssize_t offsets_size, data_size, validity_size, row_start, row_count;
+    int wide, eos_id;
+    if (!PyArg_ParseTuple(args, "OKnKnKnnnpi", &capsule, &offsets_address, &offsets_size, &data_address, &data_size,
+                          &validity_address, &validity_size, &row_start, &row_count, &wide, &eos_id))
+        return NULL;
+    const Bpe *bpe = PyCapsule_GetPointer(capsule, "_halo_packed_bpe");
+    if (!bpe)
+        return NULL;
+    if (row_start < 0 || row_count < 0 || offsets_size < (row_start + row_count + 1) * (wide ? 8 : 4) ||
+        data_size < 0)
+        return PyErr_Format(PyExc_ValueError, "Invalid row range for the text column buffers");
+    const unsigned char *offsets = (const unsigned char *)(uintptr_t)offsets_address;
+    const unsigned char *data = (const unsigned char *)(uintptr_t)data_address;
+    const unsigned char *validity = (const unsigned char *)(uintptr_t)validity_address;
+    if (!offsets || !data || data_size < 0)
+        return PyErr_Format(PyExc_ValueError, "Invalid text column buffers");
+    const size_t rows = (size_t)row_count;
+    int32_t *counts = calloc(rows + 1, sizeof(*counts));
+    if (!counts)
+        return PyErr_NoMemory();
+    IdSink sink = {0};
+    size_t declined_count = 0;
+    size_t *declined = rows ? malloc(rows * sizeof(*declined)) : NULL;
+    if (rows && !declined) {
+        free(counts);
+        return PyErr_NoMemory();
+    }
+
+    int failed = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (size_t row = 0; row < rows; row++) {
+        size_t index = (size_t)row_start + row;
+        int64_t start = wide ? (int64_t)((const int64_t *)offsets)[index] : (int64_t)((const int32_t *)offsets)[index];
+        int64_t end =
+            wide ? (int64_t)((const int64_t *)offsets)[index + 1] : (int64_t)((const int32_t *)offsets)[index + 1];
+        if (start < 0 || end < start || (size_t)end > (size_t)data_size) {
+            failed = 1;
+            break;
+        }
+        int present = !validity || (validity[index >> 3] >> (index & 7)) & 1;
+        int status = present ? encode_row_sink(bpe, data + start, (size_t)(end - start), &sink, eos_id) : 0;
+        if (status == -2) {
+            failed = 1;
+            break;
+        }
+        if (status < 0) {
+            declined[declined_count++] = row;
+            sink.count = (size_t)counts[row];
+        }
+        counts[row + 1] = (int32_t)sink.count;
+    }
+    Py_END_ALLOW_THREADS
+
+    if (failed) {
+        free(counts);
+        free(declined);
+        free(sink.ids);
+        return PyErr_NoMemory();
+    }
+    PyObject *declined_list = PyList_New((Py_ssize_t)declined_count);
+    if (!declined_list) {
+        free(counts);
+        free(declined);
+        free(sink.ids);
+        return NULL;
+    }
+    for (size_t index = 0; index < declined_count; index++) {
+        PyObject *number = PyLong_FromSize_t(declined[index]);
+        if (!number) {
+            Py_DECREF(declined_list);
+            free(counts);
+            free(declined);
+            free(sink.ids);
+            return NULL;
+        }
+        PyList_SET_ITEM(declined_list, (Py_ssize_t)index, number);
+    }
+    free(declined);
+    PyObject *offsets_bytes = PyBytes_FromStringAndSize((const char *)counts, (Py_ssize_t)(rows + 1) * 4);
+    PyObject *ids_bytes = PyBytes_FromStringAndSize((const char *)sink.ids, (Py_ssize_t)sink.count * 4);
+    free(counts);
+    free(sink.ids);
+    if (!offsets_bytes || !ids_bytes) {
+        Py_XDECREF(offsets_bytes);
+        Py_XDECREF(ids_bytes);
+        Py_DECREF(declined_list);
+        return NULL;
+    }
+    PyObject *result = Py_BuildValue("NNN", offsets_bytes, ids_bytes, declined_list);
+    if (!result) {
+        Py_DECREF(offsets_bytes);
+        Py_DECREF(ids_bytes);
+        Py_DECREF(declined_list);
+    }
+    return result;
+}
+
 static PyObject *encode(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *capsule, *texts;
     if (!PyArg_ParseTuple(args, "OO!", &capsule, &PyList_Type, &texts))
@@ -508,6 +700,7 @@ fail:
 static PyMethodDef methods[] = {
     {"build", build, METH_VARARGS, NULL},
     {"encode", encode, METH_VARARGS, NULL},
+    {"encode_flat", encode_flat, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 

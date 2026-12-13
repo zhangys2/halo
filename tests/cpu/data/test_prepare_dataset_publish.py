@@ -18,6 +18,7 @@ from halo import hardware
 from halo.checkpoint import atomic
 from halo.data.pipeline import coordinated_map
 from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.model_loading import tokenizer_setup
 from scripts.before_training import prepare_dataset
 
@@ -58,25 +59,8 @@ def test_local_publish_replaces_an_existing_dataset_on_success(tmp_path):
 
 def _stub_main(monkeypatch, tmp_path, output: str, preprocess, overwrite: bool = True) -> None:
     """``main()`` on ``output`` with everything but the bake's placement and the publish stubbed."""
-    args = types.SimpleNamespace(
-        input="in",
-        output=output,
-        overwrite=overwrite,
-        verbose=False,
-        dry_run=False,
-        private=False,
-        allow_cross_document_linear_attention=False,
-    )
-    config = types.SimpleNamespace(
-        mode="text",
-        tokenizer_backend="hf",
-        num_proc=None,
-        pack_sequences=False,
-        is_vlm=False,
-        model_name_or_path="model",
-        max_length=8,
-        num_shards=1,
-    )
+    args = prepare_dataset_tool.PrepareDatasetArguments(input="in", output=output, overwrite=overwrite)
+    config = PreprocessingConfig(mode="text", model_name_or_path="model", max_length=8)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets_cache"))
     monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
     monkeypatch.setattr(prepare_dataset, "parse_args", lambda: (args, config))
@@ -98,11 +82,7 @@ def test_a_local_output_is_baked_beside_its_destination_and_written_once(tmp_pat
     def _preprocess(*, dataset, tokenizer_or_processor, config, output_dir):
         baked_into.append(output_dir)
         _fill(output_dir)
-        return {
-            "metadata": types.SimpleNamespace(
-                total_train_examples=1, total_test_examples=0, num_shards=1, packed=False
-            )
-        }
+        return {"metadata": PreprocessedDatasetMetadata(total_train_examples=1)}
 
     _stub_main(monkeypatch, tmp_path, str(dest), _preprocess)
     prepare_dataset.main()
@@ -144,11 +124,7 @@ def test_a_rerun_reaps_the_map_copies_a_killed_bake_left(tmp_path, monkeypatch):
         scratch = coordinated_map.ensure_cache_dir()
         seen.append((scratch, sorted(os.listdir(scratch))))
         _fill(output_dir)
-        return {
-            "metadata": types.SimpleNamespace(
-                total_train_examples=1, total_test_examples=0, num_shards=1, packed=False
-            )
-        }
+        return {"metadata": PreprocessedDatasetMetadata(total_train_examples=1)}
 
     _stub_main(monkeypatch, tmp_path, str(dest), _preprocess)
     prepare_dataset.main()
@@ -289,9 +265,7 @@ def _fake_s3(existing: bool = False, push_error: Exception | None = None):
 
 def _bake_into(output_dir, **kwargs):
     _fill(output_dir)
-    return {
-        "metadata": types.SimpleNamespace(total_train_examples=1, total_test_examples=0, num_shards=1, packed=False)
-    }
+    return {"metadata": PreprocessedDatasetMetadata(total_train_examples=1)}
 
 
 def test_an_existing_remote_output_is_refused_before_the_input_loads(tmp_path, monkeypatch):

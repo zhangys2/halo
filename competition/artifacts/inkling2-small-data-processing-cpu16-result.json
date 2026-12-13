@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
- "head_commit": "3337d81891817f49aba40879e723b2aa8e9f1896",
+ "head_commit": "b0d5e2c25b43226897d9e45bbd905fae216362d6",
  "head": {
-  "commit": "3337d81891817f49aba40879e723b2aa8e9f1896",
+  "commit": "b0d5e2c25b43226897d9e45bbd905fae216362d6",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,79 +368,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 2122.6915729144557,
+   "base_rate": 2145.32426576277,
    "base_repeats": [
-    2122.6915729144557,
-    2157.823187967978,
-    2096.172389217289
+    2176.9892239033416,
+    2145.32426576277,
+    2129.4265454313154
    ],
-   "base_launch_seconds": 57.4,
-   "base_cpu_share": 0.8032397580131607,
-   "base_cgroup_cpu_share": 0.8033060921248143,
+   "base_launch_seconds": 56.7,
+   "base_cpu_share": 0.8136061826493958,
+   "base_cgroup_cpu_share": 0.8136646892347882,
    "base_launches": [
     {
-     "input_rows_per_second": 2122.6915729144557,
-     "total_s": 47.11,
-     "cpu_seconds": 605.45,
-     "launch_seconds": 57.4,
-     "cgroup_cpu_seconds": 605.5,
+     "input_rows_per_second": 2176.9892239033416,
+     "total_s": 45.935,
+     "cpu_seconds": 597.968,
+     "launch_seconds": 56.0,
+     "cgroup_cpu_seconds": 598.011,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 2157.823187967978,
-     "total_s": 46.343,
-     "cpu_seconds": 613.778,
-     "launch_seconds": 56.8,
-     "cgroup_cpu_seconds": 613.825,
+     "input_rows_per_second": 2145.32426576277,
+     "total_s": 46.613,
+     "cpu_seconds": 608.696,
+     "launch_seconds": 56.7,
+     "cgroup_cpu_seconds": 608.74,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 2096.172389217289,
-     "total_s": 47.706,
-     "cpu_seconds": 603.636,
-     "launch_seconds": 58.4,
-     "cgroup_cpu_seconds": 603.682,
+     "input_rows_per_second": 2129.4265454313154,
+     "total_s": 46.961,
+     "cpu_seconds": 604.238,
+     "launch_seconds": 57.0,
+     "cgroup_cpu_seconds": 604.286,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 12371.644191513053,
+   "head_rate": 20708.22116380203,
    "head_repeats": [
-    12371.644191513053,
-    12769.761205465456,
-    12208.521548040531
+    20955.574182732606,
+    20177.562550443905,
+    20708.22116380203
    ],
-   "head_launch_seconds": 18.5,
-   "head_cpu_share": 0.43666491401707286,
-   "head_cgroup_cpu_share": 0.4367422367932698,
+   "head_launch_seconds": 15.1,
+   "head_cpu_share": 0.28027283081383314,
+   "head_cgroup_cpu_share": 0.28033754400496996,
    "head_launches": [
     {
-     "input_rows_per_second": 12371.644191513053,
-     "total_s": 8.083,
-     "cpu_seconds": 56.473,
-     "launch_seconds": 18.5,
-     "cgroup_cpu_seconds": 56.483,
+     "input_rows_per_second": 20955.574182732606,
+     "total_s": 4.772,
+     "cpu_seconds": 21.717,
+     "launch_seconds": 15.0,
+     "cgroup_cpu_seconds": 21.722,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 12769.761205465456,
-     "total_s": 7.831,
-     "cpu_seconds": 56.007,
-     "launch_seconds": 18.0,
-     "cgroup_cpu_seconds": 56.017,
+     "input_rows_per_second": 20177.562550443905,
+     "total_s": 4.956,
+     "cpu_seconds": 22.112,
+     "launch_seconds": 15.2,
+     "cgroup_cpu_seconds": 22.117,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 12208.521548040531,
-     "total_s": 8.191,
-     "cpu_seconds": 56.587,
-     "launch_seconds": 19.0,
-     "cgroup_cpu_seconds": 56.598,
+     "input_rows_per_second": 20708.22116380203,
+     "total_s": 4.829,
+     "cpu_seconds": 21.655,
+     "launch_seconds": 15.1,
+     "cgroup_cpu_seconds": 21.66,
      "dir": "/bench/final/results/inkling2-small-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.05947141424719639,
+   "noise_margin": 0.053409328444443946,
    "within_noise": false,
-   "speedup": 5.828281578621799,
+   "speedup": 9.65272313108304,
    "checks": {
     "inputs": {
      "pass": true,
@@ -480,25 +480,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 44.175,
-      "measured_median_s": 47.11,
-      "ratio": 0.938,
-      "warm_up_launch_s": 54.2
+      "warm_up_s": 44.044,
+      "measured_median_s": 46.613,
+      "ratio": 0.945,
+      "warm_up_launch_s": 54.1
      },
      "head": {
-      "warm_up_s": 7.225,
-      "measured_median_s": 8.083,
-      "ratio": 0.894,
-      "warm_up_launch_s": 17.1
+      "warm_up_s": 4.453,
+      "measured_median_s": 4.829,
+      "ratio": 0.922,
+      "warm_up_launch_s": 14.5
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 39.03,
-     "launch_saved_s": 38.9,
-     "needed_s": 19.27,
-     "margin_s": 19.63,
+     "clock_saved_s": 41.78,
+     "launch_saved_s": 41.6,
+     "needed_s": 21.34,
+     "margin_s": 20.26,
      "problems": [],
      "pass": true
     }
@@ -506,14 +506,14 @@
   }
  ],
  "verdict": {
-  "gain": 5.828281578621799,
+  "gain": 9.652723131083041,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 407.8,
- "launch_seconds": 299.4,
+ "wall_seconds": 342.1,
+ "launch_seconds": 283.6,
  "launches": 8
 }

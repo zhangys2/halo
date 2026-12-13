@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
- "head_commit": "89ba35e6ead511717a0b4c9689fc9314b9d96ecc",
+ "head_commit": "020fdeede8b026ed70b78f5ac29c8807468fda5a",
  "head": {
-  "commit": "89ba35e6ead511717a0b4c9689fc9314b9d96ecc",
+  "commit": "020fdeede8b026ed70b78f5ac29c8807468fda5a",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,79 +368,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 2161.4611477358694,
+   "base_rate": 2135.748152577848,
    "base_repeats": [
-    2176.231202802986,
-    2160.9940572663427,
-    2161.4611477358694
+    2135.748152577848,
+    2128.927871923699,
+    2143.347050754458
    ],
-   "base_launch_seconds": 57.3,
-   "base_cpu_share": 0.7361058575597104,
-   "base_cgroup_cpu_share": 0.7361679995677078,
+   "base_launch_seconds": 58.1,
+   "base_cpu_share": 0.7266082183588911,
+   "base_cgroup_cpu_share": 0.7266682862756824,
    "base_launches": [
     {
-     "input_rows_per_second": 2176.231202802986,
-     "total_s": 45.951,
-     "cpu_seconds": 542.141,
-     "launch_seconds": 57.5,
-     "cgroup_cpu_seconds": 542.189,
+     "input_rows_per_second": 2135.748152577848,
+     "total_s": 46.822,
+     "cpu_seconds": 544.34,
+     "launch_seconds": 57.9,
+     "cgroup_cpu_seconds": 544.385,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 2160.9940572663427,
-     "total_s": 46.275,
-     "cpu_seconds": 537.039,
-     "launch_seconds": 57.3,
-     "cgroup_cpu_seconds": 537.084,
+     "input_rows_per_second": 2128.927871923699,
+     "total_s": 46.972,
+     "cpu_seconds": 544.178,
+     "launch_seconds": 58.1,
+     "cgroup_cpu_seconds": 544.226,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 2161.4611477358694,
-     "total_s": 46.265,
-     "cpu_seconds": 544.895,
-     "launch_seconds": 57.3,
-     "cgroup_cpu_seconds": 544.941,
+     "input_rows_per_second": 2143.347050754458,
+     "total_s": 46.656,
+     "cpu_seconds": 544.345,
+     "launch_seconds": 58.5,
+     "cgroup_cpu_seconds": 544.392,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 14547.570555717197,
+   "head_rate": 23250.406882120435,
    "head_repeats": [
-    14547.570555717197,
-    14590.020426028595,
-    14543.339150668993
+    22988.505747126437,
+    23342.67040149393,
+    23250.406882120435
    ],
-   "head_launch_seconds": 17.7,
-   "head_cpu_share": 0.21941373290660462,
-   "head_cgroup_cpu_share": 0.2194864707593832,
+   "head_launch_seconds": 15.4,
+   "head_cpu_share": 0.2960142390289449,
+   "head_cgroup_cpu_share": 0.29607259570494865,
    "head_launches": [
     {
-     "input_rows_per_second": 14547.570555717197,
-     "total_s": 6.874,
-     "cpu_seconds": 24.132,
-     "launch_seconds": 17.7,
-     "cgroup_cpu_seconds": 24.14,
+     "input_rows_per_second": 22988.505747126437,
+     "total_s": 4.35,
+     "cpu_seconds": 20.003,
+     "launch_seconds": 15.4,
+     "cgroup_cpu_seconds": 20.007,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 14590.020426028595,
-     "total_s": 6.854,
-     "cpu_seconds": 23.962,
-     "launch_seconds": 17.7,
-     "cgroup_cpu_seconds": 23.97,
+     "input_rows_per_second": 23342.67040149393,
+     "total_s": 4.284,
+     "cpu_seconds": 20.29,
+     "launch_seconds": 15.2,
+     "cgroup_cpu_seconds": 20.294,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 14543.339150668993,
-     "total_s": 6.876,
-     "cpu_seconds": 24.358,
-     "launch_seconds": 17.7,
-     "cgroup_cpu_seconds": 24.365,
+     "input_rows_per_second": 23250.406882120435,
+     "total_s": 4.301,
+     "cpu_seconds": 20.745,
+     "launch_seconds": 15.4,
+     "cgroup_cpu_seconds": 20.749,
      "dir": "/bench/final/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.01,
+   "noise_margin": 0.015052420145012832,
    "within_noise": false,
-   "speedup": 6.730433517602561,
+   "speedup": 10.88630551034643,
    "checks": {
     "inputs": {
      "pass": true,
@@ -480,25 +480,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 45.534,
-      "measured_median_s": 46.265,
-      "ratio": 0.984,
-      "warm_up_launch_s": 59.2
+      "warm_up_s": 45.169,
+      "measured_median_s": 46.822,
+      "ratio": 0.965,
+      "warm_up_launch_s": 56.2
      },
      "head": {
-      "warm_up_s": 6.597,
-      "measured_median_s": 6.874,
-      "ratio": 0.96,
-      "warm_up_launch_s": 17.3
+      "warm_up_s": 4.108,
+      "measured_median_s": 4.301,
+      "ratio": 0.955,
+      "warm_up_launch_s": 15.0
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 39.39,
-     "launch_saved_s": 39.6,
-     "needed_s": 19.54,
-     "margin_s": 20.06,
+     "clock_saved_s": 42.52,
+     "launch_saved_s": 42.7,
+     "needed_s": 21.89,
+     "margin_s": 20.81,
      "problems": [],
      "pass": true
     }
@@ -506,14 +506,14 @@
   }
  ],
  "verdict": {
-  "gain": 6.730433517602562,
+  "gain": 10.88630551034643,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 355.6,
- "launch_seconds": 301.7,
+ "wall_seconds": 348.2,
+ "launch_seconds": 291.7,
  "launches": 8
 }

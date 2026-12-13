@@ -15,6 +15,7 @@ from array import array
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import multiprocess
@@ -195,13 +196,37 @@ def _flat_array(encode_flat: Callable, array: pa.Array, start: int, count: int, 
     )
 
 
-def _build_encoders(compiler: str, state: dict, scratch_dir: str) -> tuple[_Encode, _FlatEncode]:
-    """Compile the C source once and return ``(per-document encode, flat encode)`` over the one built engine."""
-    module = _load_module(compiler, scratch_dir)
+def _bind_encoders(module: ModuleType, state: dict) -> tuple[_Encode, _FlatEncode]:
     data = module.build(*_vocabulary_tables(state["model"]), _unicode_table(), *_added_token_tables(state))
     return functools.partial(module.encode, data), functools.partial(
         _flat_array, functools.partial(module.encode_flat, data)
     )
+
+
+def _build_encoders(compiler: str, state: dict, scratch_dir: str) -> tuple[_Encode, _FlatEncode]:
+    return _bind_encoders(_load_module(compiler, scratch_dir), state)
+
+
+def compile_packed_bpe(scratch_dir: str) -> ModuleType | None:
+    """Compile the native code independently of the tokenizer and input; return None if GCC is unavailable."""
+    try:
+        if compiler := shutil.which("gcc"):
+            return _load_module(compiler, scratch_dir)
+        logger.warning("Native packed-text BPE unavailable (gcc not found); using the regular bake")
+    except (OSError, subprocess.SubprocessError, ImportError) as exc:
+        logger.warning("Native packed-text BPE unavailable (%s); using the regular bake", exc)
+    return None
+
+
+def build_compiled_flat_encoder(tokenizer: PreTrainedTokenizerFast, module: ModuleType) -> _FlatEncode | None:
+    """Bind the supported live tokenizer to the compiled code, without making a fork-worker copy."""
+    try:
+        if (state := _supported_state(tokenizer, for_fork=False)) is not None:
+            _, flat = _bind_encoders(module, state)
+            return flat
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        logger.warning("Flat packed-text BPE unavailable (%s); using the regular bake", exc)
+    return None
 
 
 def _encode_hf(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:

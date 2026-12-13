@@ -1,20 +1,11 @@
-"""Tokenize a packed raw-text split into Arrow columns in one process, on a thread pool.
-
-The bake's map forks one worker per CPU, ships every batch of examples through the fork pickler, gathers dicts of
-Python lists and writes a map cache file. The native encoder already writes ids faster than that, and it can read the
-text column's own Arrow buffers and write int32 buffers with the GIL released, so one process fills the same two
-columns with no pickling, no per-example Python layer and no cache file. Row content is unchanged: the same native
-encoder, the same rejection rows for a row that is not usable, the same eos append, and Hugging Face for the few rows
-the native encoder declines.
-
-Used only inside the ephemeral bake on a single process; every other caller keeps the forked map path.
-"""
+"""Tokenize packed raw text from Arrow buffers in one process, with Hugging Face fallback per document."""
 
 import hashlib
 import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
 from typing import Any
 
 import numpy as np
@@ -56,6 +47,15 @@ def _probe(tokenizer: PreTrainedTokenizerFast, flat: _Flat) -> bool:
     for index in declined:
         rows[index] = native._encode_hf(tokenizer, [texts[index]])[0]
     return rows == native._encode_hf(tokenizer, texts)
+
+
+def build_verified_flat_encoder(tokenizer: PreTrainedTokenizerFast, module: ModuleType) -> _Flat | None:
+    """Bind and probe the already compiled flat encoder, or decline unsupported or disagreeing tokenizers."""
+    flat = native.build_compiled_flat_encoder(tokenizer, module)
+    if flat is not None and not _probe(tokenizer, flat):
+        logger.warning("The flat native BPE failed its startup probe; using the regular bake")
+        return None
+    return flat
 
 
 def warm_flat_encoder(tokenizer: Any, *, scratch_dir: str) -> None:
@@ -104,38 +104,50 @@ def supports_inproc_tokenization(dataset: Dataset, tokenizer: Any, config: Prepr
 _REJECTION_IDS = np.zeros(1, dtype=np.int32)
 
 
-def _encode_batch(
+def encode_text_batch(
     flat: _Flat,
     tokenizer: PreTrainedTokenizerFast,
     array: pa.Array,
     start: int,
     count: int,
     eos_id: int,
+    *,
+    preserve_rejections: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
-    """``(offsets, values, rejected rows)`` for ``count`` rows at ``start``: each row's ids, or the rejection row."""
+    """Return flat ids, offsets and rejected row indices; rejected ids are ``[0]`` or empty as requested."""
     offsets, ids, declined = flat(array, start, count, eos_id)
     bounds = np.frombuffer(offsets, dtype=np.int32)
     values = np.frombuffer(ids, dtype=np.int32)
     counts = np.diff(bounds)
-    keep = counts > 0
-    if not declined and keep.all():
-        return bounds, values, []
+    if not declined:
+        if not preserve_rejections:
+            return bounds, values, np.flatnonzero(counts == 0).tolist()
+        if counts.all():
+            return bounds, values, []
     # Rare: a row Hugging Face must encode (a lone surrogate, an added token, an over-long piece) or a row with no
     # ids at all. Rebuild this batch row by row so the insertion cannot shift any other row's ids.
     rows: list[np.ndarray] = []
     rejected: list[int] = []
+    fallback = dict(
+        zip(
+            declined,
+            native._encode_hf(tokenizer, [array[start + row].as_py() for row in declined]) if declined else (),
+            strict=True,
+        )
+    )
     for row in range(count):
-        if row in declined:
-            text = array[start + row].as_py()
-            encoded = list(native._encode_hf(tokenizer, [text])[0])
+        if row in fallback:
+            encoded = fallback[row]
             if eos_id >= 0:
                 encoded.append(eos_id)
-            rows.append(np.asarray(encoded or [0], dtype=np.int32))
+            if encoded:
+                rows.append(np.asarray(encoded, dtype=np.int32))
+                continue
         elif counts[row]:
             rows.append(values[bounds[row] : bounds[row + 1]])
-        else:
-            rows.append(_REJECTION_IDS)
-            rejected.append(row)
+            continue
+        rows.append(_REJECTION_IDS if preserve_rejections else _REJECTION_IDS[:0])
+        rejected.append(row)
     rebuilt_offsets = np.zeros(len(rows) + 1, dtype=np.int32)
     np.cumsum([len(row) for row in rows], out=rebuilt_offsets[1:])
     return rebuilt_offsets, np.concatenate(rows) if rows else np.zeros(0, dtype=np.int32), rejected
@@ -173,7 +185,7 @@ def tokenize_packed_text_inproc(
     with ThreadPoolExecutor(max_workers=min(workers, max(1, len(batches)))) as pool:
         parts = list(
             pool.map(
-                lambda item: _encode_batch(flat, tokenizer, item[0], item[1], item[2], eos_id),
+                lambda item: encode_text_batch(flat, tokenizer, item[0], item[1], item[2], eos_id),
                 batches,
             )
         )

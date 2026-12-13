@@ -6,6 +6,7 @@ tokenizer, and TRL's cached pack.
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 
@@ -20,7 +21,12 @@ from halo.data.preprocessed.inproc_tokenize import (
     tokenize_packed_text_inproc,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.prepare_dataset_tool import bake, warm_native_encoder
+from halo.data.preprocessed.prepare_dataset_tool import (
+    PrepareDatasetArguments,
+    bake,
+    run_dataset_preparation,
+    warm_native_encoder,
+)
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from tests.cpu.data import test_native_packed_bpe as packed
 
@@ -216,3 +222,50 @@ def test_bake_writes_the_same_rows_with_the_in_process_path(byte_bpe, tmp_path):
     packed = load_from_disk(output)["train"]
     assert packed[:] == expected[:]
     assert not scratch.exists()
+
+
+@pytest.fixture
+def packed_model(byte_bpe, tmp_path):
+    model = tmp_path / "model"
+    byte_bpe.save_pretrained(model)
+    (model / "config.json").write_text('{"model_type":"qwen3"}')
+    return model
+
+
+@pytest.mark.parametrize(
+    ("num_proc", "split_special_tokens", "has_compiler"),
+    [(1, False, True), (1, True, True), (4, False, True), (4, True, True), (4, False, False)],
+)
+def test_parquet_bake_keeps_bfd_groups_after_rejections(
+    byte_bpe, packed_model, tmp_path, monkeypatch, num_proc, split_special_tokens, has_compiler
+):
+    byte_bpe.split_special_tokens = split_special_tokens
+    byte_bpe.init_kwargs["split_special_tokens"] = split_special_tokens
+    byte_bpe.save_pretrained(packed_model)
+    if not has_compiler:
+        which = native_packed_bpe.shutil.which
+        monkeypatch.setattr(native_packed_bpe.shutil, "which", lambda name: None if name == "gcc" else which(name))
+    pattern = ["abc", "12", "😀 e\u0301", "a bC [TAG]", "x<eos>y", None, "", "b" * 141]
+    documents = [None] + pattern * 180 + ["abcd " * 800, "", "12"] + pattern * 140
+    source = tmp_path / "docs.parquet"
+    pq.write_table(pa.table({"body": pa.array(documents, type=pa.large_string())}), source, row_group_size=257)
+    config = _config(model_name_or_path=str(packed_model), text_field="body", max_length=31, num_proc=num_proc)
+    ids, _ = _kept(documents, byte_bpe, append_eos=True)
+    oracle = Dataset(pa.table({"input_ids": pa.array(ids, pa.list_(pa.int32()))}))
+    with scratch_dataset_maps(str(tmp_path / "oracle")):
+        expected = coordinated_pack(oracle, seq_length=31, strategy="bfd", split="oracle", num_proc=1)
+    output = tmp_path / "packed"
+    run_dataset_preparation(PrepareDatasetArguments(str(source), str(output)), config)
+    result = load_from_disk(output)["train"]
+    assert result.features == expected.features
+    assert result[:] == expected[:]
+
+
+def test_parquet_bake_does_not_publish_when_every_document_is_rejected(packed_model, tmp_path):
+    source = tmp_path / "docs.parquet"
+    pq.write_table(pa.table({"text": pa.array([None, "", None], pa.string())}), source, row_group_size=2)
+    output = tmp_path / "packed"
+    config = _config(model_name_or_path=str(packed_model), num_proc=4)
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped during tokenization"):
+        run_dataset_preparation(PrepareDatasetArguments(str(source), str(output)), config)
+    assert not output.exists()

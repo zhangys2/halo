@@ -15,13 +15,17 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Packed raw-text preparation in `halo/data/preprocessed/tokenization.py` encodes 64 documents at a time, drops rejected rows with an Arrow mask instead of Dataset.filter, and encodes them with a native BPE built from the loaded Gemma 4 tokenizer (SentencePiece style: spaces become the ▁ character, one merge pass over the whole document, byte fallback for unknown characters). A minimum tree picks the next merge. The C source (`native_packed_bpe.c`) is compiled at run time with the image's gcc into a temporary directory. Forked map workers inherit the encoder and a copy of the tokenizer instead of unpickling it. Any unsupported case (other tokenizer, a complete added-token literal in the text, no gcc, compile failure, unusable scratch) falls back to the Hugging Face tokenizer. On gemma4-26b-a4b-data-processing-cpu16 the packed input_ids and seq_lengths match the base, and the sample goes from 2290.7 to 7433.8 input rows/s. Chat, vision, and other tokenizer paths are unchanged.
+The packed Gemma bake encodes Arrow string buffers on threads without the GIL, then packs the resulting
+table in the same batches as TRL without writing intermediate map files. The native SentencePiece encoder
+cuts where no vocabulary token can span a boundary. Each thread remembers repeated pieces in its own
+bounded memo. The input load overlaps the tokenizer load and encoder build. Packed IDs and sequence
+lengths match the base.
 
 ## Result
 
-The headline is 2303.4 rows/s without the change and 9873.6 rows/s with it, over the whole pinned FineWeb-Edu sample, 3 repeats per side, gain 4.2866. The row is CPU-only, 16 map workers on CPUs 0-15. `run.hardware` is empty. Median launch-to-exit time is 54.3 seconds on the base and 21.1 seconds on the candidate.
-
-- whole sample: 2303.4 to 9873.6 rows/s
+The whole bake goes from 2,161.5 to 14,547.6 input rows/s (6.7304×). The unchanged kit ran the pinned
+FineWeb-Edu sample on CPUs 0–15 with three cold repeats per side. Median launch-to-exit time fell
+from 57.3 to 17.7 seconds.
 
 ## How to reproduce
 
@@ -29,15 +33,20 @@ The headline is 2303.4 rows/s without the change and 9873.6 rows/s with it, over
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16
 ```
 
-The manifest sets `run.gpus` to 1 and `run.minutes` to 2. The candidate took 21.1 seconds from launch to exit in the kit run. The config is `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
+Use the Halo 1.3.0 image and the row's `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`.
 
 ## What it builds on
 
-The idea of a C BPE encoder compiled at run time, with a fallback to Hugging Face, came from the public descriptions in [Rooster-Cogburn77/halo](https://github.com/Rooster-Cogburn77/halo) and [Droptops/halo](https://github.com/Droptops/halo). No code was copied from any fork; the encoder was written from the tokenizer's serialized rules. The code is shared with this team's other data-processing submissions.
+The team's other CPU entries share the native BPE code. The team took the native encoder idea from
+the public descriptions in [Rooster-Cogburn77/halo](https://github.com/Rooster-Cogburn77/halo) and
+[Droptops/halo](https://github.com/Droptops/halo), and the in-process Arrow design from a clean-room
+analysis of Rooster-Cogburn77's public descriptions. No code was copied from any fork.
 
 ## Limits
 
-The change does not affect the training loop, so the 15 single-step-time points do not apply. It was measured only on this data-processing row. The organizers rerun CPU rows on their own machines, so 9873.6 rows/s is not the judged number. The native path needs `gcc` in the image and falls back to the Hugging Face tokenizer otherwise. `final_review` is false.
+The flat encoder requires the supported SentencePiece profile, `gcc`, and an unindexed Arrow string
+column in a single-process bake. Unsupported splits use the existing map. Rows containing a whole
+added-token literal use Hugging Face. The result applies to data processing, not the training loop.
 
 ## Acknowledgment
 

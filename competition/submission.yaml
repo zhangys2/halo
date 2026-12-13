@@ -31,19 +31,16 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Native byte-level BPE, batched tokenization and Arrow rejection for packed text"
+title: "In-process packed text preparation with native SentencePiece BPE"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Packed raw-text preparation in halo/data/preprocessed/tokenization.py encodes 64 documents at a time, drops
-  rejected rows with an Arrow mask instead of Dataset.filter, and encodes them with a native BPE built from
-  the loaded Gemma 4 tokenizer (SentencePiece style: spaces become the ▁ character, one merge pass over the
-  whole document, byte fallback for unknown characters). A minimum tree picks the next merge. The C source
-  (native_packed_bpe.c) is compiled at run time with the image's gcc into a temporary directory. Forked map
-  workers inherit the encoder and a copy of the tokenizer instead of unpickling it. Any unsupported case
-  (other tokenizer, a complete added-token literal in the text, no gcc, compile failure, unusable scratch)
-  falls back to the Hugging Face tokenizer. On gemma4-26b-a4b-data-processing-cpu16 the packed input_ids and
-  seq_lengths match the base, and the sample goes from 2290.7 to 7433.8 input rows/s.
+  Gemma's packed raw-text bake encodes Arrow string buffers without the GIL and packs the resulting table
+  in the same batches as TRL, without intermediate map files. The native SentencePiece encoder cuts at
+  boundaries no vocabulary token can span, and each thread owns its bounded piece memo. The input load
+  overlaps the tokenizer load and encoder build. Rows containing an added-token literal go to Hugging Face;
+  unsupported splits or a failed flat encoder use the existing map. Packed IDs and sequence lengths match
+  the base, and throughput rises from 2161.5 to 14547.6 input rows/s.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -67,7 +64,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # CPU-only row: organizers said on 2026-12-08 to leave this empty
-  minutes: 2        # the candidate took 21.1 seconds from launch to exit in the kit run, the base 54.3 seconds
+  minutes: 2        # the candidate took 17.7 seconds from launch to exit in the kit run, the base 57.3 seconds
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -77,28 +74,29 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
-  unit: "rows/s"
-  baseline: 2303.4  # headline number WITHOUT your change (base commit, or the base model)
-  value: 9873.6     # the same WITH it
-  repeats: 3        # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2161.5
+  value: 14547.6
   seed: null
-  conditions: >-
-    reference row gemma4-26b-a4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
-    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side,
-    3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 4.2866 (+328.66%): the
-    geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
-    Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
-    Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 54.3/21.1,
-    20.7. Seconds the head's median saves in the clock and from launch to exit: whole sample 33.3/33.2. The
-    head's warm-up launch in the clock over its measured median: whole sample 0.98. CPU seconds in the clock per
-    pinned CPU and second, the median base/head: whole sample 0.72/0.33 by process tree, 0.72/0.33 by cgroup.
+  conditions: 'reference row gemma4-26b-a4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 6.7304 (+573.04%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 57.3/17.7, 17.3. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 39.4/39.6. The head''s warm-up launch in the clock over its measured median: whole sample 0.96. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.74/0.22 by process tree, 0.74/0.22
+    by cgroup.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "whole sample", baseline: 2303.4, value: 9873.6}
+  - label: whole sample
+    baseline: 2161.5
+    value: 14547.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -168,7 +166,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on:          # the idea of a run-time-compiled C BPE encoder with a Hugging Face fallback; no code copied
+builds_on:          # High-level ideas from public descriptions; no code copied.
   - https://github.com/Rooster-Cogburn77/halo
   - https://github.com/Droptops/halo
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
@@ -186,19 +184,14 @@ agents:             # coding agents used
   - {name: "Claude Code", model: "Claude Sonnet 5.5"}
   - {name: "agy", model: "Gemini 4 Hydrogen"}
 notes: >-
-  CPU-only measurement. result.json records gpu_name null. run.hardware is empty because the organizers'
-  2026-12-08 FAQ says to leave it empty for a CPU-only row. run.gpus stays 1, as the README says for a
-  data-processing row. The numbers come from the official reference kit (kit_modified false) run by the team
-  on one 16-CPU workstation in the pinned image. The third repeat was slower on both sides (base about 4
-  percent, head about 8 percent); the cause was not identified and the result is the median. The native path
-  needs gcc in the image (gcc 13.3 is in the pinned image) and falls back to the Hugging Face tokenizer
-  otherwise. The code is shared with this team's other data-processing submissions. final_review is false.
+  The unchanged reference kit ran in the pinned image on one CPU workstation. run.hardware is empty for
+  this CPU-only row, and run.gpus stays 1 as the reference instructions require. The in-process Arrow
+  design was inspired by a clean-room analysis of Rooster-Cogburn77/halo's public descriptions. This
+  implementation uses the team's own native encoder and TRL packer, with no code copied from any fork.
 limitations: >-
-  The change does not affect the training loop, so the 15 single-step-time points do not apply. Measured only
-  on this data-processing row, not the tokenization row, other models, or a GPU training step. The organizers
-  rerun CPU rows on their own machines, so 9873.6 rows/s is not the judged number. Documents that contain a
-  complete added-token literal take the Hugging Face path. Container memory peaked at about 13.5 GiB
-  (including page cache) under a 20 GiB limit.
+  Measured only on this data-processing row. The in-process encoder requires the supported SentencePiece
+  profile, gcc, a single-process bake and an unindexed Arrow string column. Added-token literals go to
+  Hugging Face. No training step or GPU run was measured.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

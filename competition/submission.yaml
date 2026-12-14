@@ -52,7 +52,7 @@ optimization:
   dataset: "HuggingFaceFW/fineweb-edu"
   subset: "sample-10BT"
   dataset_reason: ""
-  post: ""
+  post: "https://x.com/zhangys660/status/2132299967356121240"
 
 finetune:
   checkpoint: ""

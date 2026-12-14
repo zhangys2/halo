@@ -71,15 +71,16 @@ partner:
     scoring ran locally under Landlock.
   url: ""
   video: ""
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - https://huggingface.co/datasets/zhangys1/halo-competition-trajectories/resolve/main/trajectories-ft-gemma.tar.gz
 builds_on:
   - https://huggingface.co/google/gemma-4-26B-A4B-it
   - https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
   - https://huggingface.co/zhangys1/halo-gemma-4-26b-quant-sft-v3
   - https://huggingface.co/datasets/zhangys1/halo-quant-sft-v3-data
   - https://github.com/whitecircle/halo
-writeup: ""
+writeup: "https://huggingface.co/spaces/zhangys1/halo-ft-gemma-writeup"
 artifacts:
   - competition/evidence.json
 agents:

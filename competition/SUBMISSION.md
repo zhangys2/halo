@@ -37,7 +37,7 @@ The runtime-compiled C BPE encoder with Hugging Face fallback came from public d
 
 ## Limits
 
-The change does not affect the training loop, so single-step-time points do not apply. Measured only on gpt-oss-20b-data-processing-cpu16, not the tokenization row or a GPU training step. Organizers rerun CPU rows on their own machines, so 39077.8 rows/s is not the judged number. The fused Parquet path is narrowly gated to single-file local Parquet (no Hugging Face schema metadata), text mode, HF tokenizer backend, BFD packing, no held-out split, num_shards=1, no completion-only training, no VLM/image columns, string/large_string text column, and available gcc; all other inputs decline to the regular bake path. Documents containing a complete added-token literal or a piece over 128 bytes fall back to Hugging Face. `final_review` is false.
+The change does not affect the training loop, so single-step-time points do not apply. Measured only on gpt-oss-20b-data-processing-cpu16, not the tokenization row or a GPU training step. Organizers rerun CPU rows on their own machines, so 39077.8 rows/s is not the judged number. The fused Parquet path is narrowly gated to single-file local Parquet (no Hugging Face schema metadata), text mode, HF tokenizer backend, BFD packing, no held-out split, num_shards=1, no completion-only training, no VLM/image columns, string/large_string text column, and available gcc; all other inputs decline to the regular bake path. Documents containing a complete added-token literal or a piece over 128 bytes fall back to Hugging Face. `final_review` is true.
 
 ## Acknowledgment
 

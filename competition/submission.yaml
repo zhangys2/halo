@@ -69,14 +69,15 @@ partner:
   url: ""
   video: ""
 
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - https://huggingface.co/datasets/zhangys1/halo-competition-trajectories/resolve/main/trajectories-opt-o200k.tar.gz
 builds_on:          # high-level ideas from public descriptions only; no code copied
   - https://github.com/Rooster-Cogburn77/halo
   - https://github.com/Droptops/halo
   - https://github.com/James-Begin/halo
   - https://github.com/alexgaoth/halo
-writeup: ""
+writeup: "https://huggingface.co/spaces/zhangys1/halo-opt-gpt-oss-writeup"
 artifacts:
   - competition/artifacts/gpt-oss-20b-data-processing-cpu16-result.json
 agents:
@@ -93,7 +94,7 @@ notes: >-
   data-processing row. Numbers come from the unchanged official reference kit (kit_modified false) on
   one 16-CPU workstation in the pinned image. Repeat spread is 4.4% on the base and 0.8% on the head;
   the reported number is the median. The native path needs gcc in the image (gcc 13.3 is in the pinned
-  image) and falls back cleanly otherwise. final_review is false.
+  image) and falls back cleanly otherwise. final_review is true.
 limitations: >-
   The change does not affect the training loop, so single-step-time points do not apply. Measured only
   on gpt-oss-20b-data-processing-cpu16, not the tokenization row or a GPU training step. Organizers
